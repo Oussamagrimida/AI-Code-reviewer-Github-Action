@@ -2889,3 +2889,37 @@ class TestReviewStability:
         assert len(calls) == 3
         assert len(result["issues"]) == 1
         assert result["issues"][0]["line"] == 2
+
+
+    def test_cross_file_schema_error_does_not_discard_primary_findings(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+        monkeypatch.setenv("ENABLE_MULTI_PASS", "true")
+        monkeypatch.setenv("ENABLE_CRITIC_PASS", "false")
+
+        diff_files = [
+            {"path": "a.py", "patch": "@@ -1,1 +1,2 @@\n+from b import helper\n+def f(): return helper()\n"},
+            {"path": "b.py", "patch": "@@ -1,1 +1,2 @@\n+def helper(x):\n+    return x\n"},
+        ]
+        valid_issue = {
+            "path": "a.py",
+            "line": 2,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.90,
+            "explanation": "helper() is called without required argument x.",
+            "impact": "Raises TypeError.",
+            "remediation": "Pass x to helper(x).",
+        }
+
+        def fake_post(payload, headers, **kw):
+            sys_prompt = payload["messages"][0]["content"]
+            if sys_prompt == llm_review.CROSS_FILE_PROMPT:
+                return _make_nvidia_response('{"summary": "Cross-file.", "issues": null}')
+            if sys_prompt == llm_review.CORRECTNESS_PROMPT:
+                return _make_nvidia_response(json.dumps({"summary": "Ok.", "issues": [valid_issue]}))
+            return _make_nvidia_response('{"summary": "Ok.", "issues": []}')
+
+        monkeypatch.setattr(llm_review, "_call_nvidia_with_retry", fake_post)
+        result = llm_review.review_diff(diff_files, multi_pass=True)
+        assert len(result["issues"]) == 1
+        assert result["issues"][0]["path"] == "a.py"

@@ -1788,10 +1788,10 @@ def _run_multi_pass_review(files: list, chunks: list, headers: dict) -> dict:
             all_issues.extend(validated_cross["issues"])
             if validated_cross.get("summary"):
                 summaries.append(validated_cross["summary"])
-        except NVIDIAResponseTruncatedError:
+        except (NVIDIAResponseTruncatedError, ReviewValidationError) as exc:
             print(
                 "Skipping cross-file pass for all files: "
-                "NVIDIA response was truncated."
+                f"{exc}"
             )
 
     # Pass 5: Synthesis, Semantic Deduplication & Optional Critic Verification
