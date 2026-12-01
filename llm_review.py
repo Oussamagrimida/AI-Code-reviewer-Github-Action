@@ -433,6 +433,7 @@ def _analyze_diff_structure(files: list) -> dict:
             "added_line_count": len(added_lines),
             "added_lines": sorted(added_lines),
             "modified_functions": [],
+            "function_ranges": [],
             "classes": [],
             "is_config": lang in ("json", "yaml", "toml"),
             "is_doc": lang in ("markdown", "unknown") and ext in (".md", ".rst", ".txt"),
@@ -459,6 +460,9 @@ def _analyze_diff_structure(files: list) -> dict:
                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             defined_funcs.add(node.name)
                             end_lineno = getattr(node, "end_lineno", node.lineno)
+                            file_info["function_ranges"].append(
+                                (node.lineno, end_lineno, node.name)
+                            )
                             func_lines = set(range(node.lineno, end_lineno + 1))
                             if func_lines & added_lines:
                                 file_info["modified_functions"].append(node.name)
@@ -1180,7 +1184,32 @@ def _is_speculative_open_error_handling(issue: dict) -> bool:
     )
 
 
-def _are_duplicate_issues(issue1: dict, issue2: dict) -> bool:
+def _enclosing_function_name(
+    path: str,
+    line: int,
+    structure: dict | None,
+) -> str | None:
+    """Return the innermost Python function enclosing ``line`` if known."""
+    if not isinstance(structure, dict):
+        return None
+    file_info = structure.get("files_info", {}).get(path, {})
+    ranges = file_info.get("function_ranges") or []
+    best_name = None
+    best_span = None
+    for start, end, name in ranges:
+        if start <= line <= end:
+            span = end - start
+            if best_span is None or span < best_span:
+                best_span = span
+                best_name = name
+    return best_name
+
+
+def _are_duplicate_issues(
+    issue1: dict,
+    issue2: dict,
+    structure: dict | None = None,
+) -> bool:
     if not isinstance(issue1, dict) or not isinstance(issue2, dict):
         return False
 
@@ -1198,7 +1227,14 @@ def _are_duplicate_issues(issue1: dict, issue2: dict) -> bool:
     same_reported_category = issue1.get("category") == issue2.get("category")
     same_category = cat1 == cat2
     line_diff = abs(line1 - line2)
-    if line_diff > 2:
+
+    path = issue1.get("path", "")
+    fn1 = _enclosing_function_name(path, line1, structure)
+    fn2 = _enclosing_function_name(path, line2, structure)
+    same_ast_function = fn1 is not None and fn1 == fn2
+
+    max_line_diff = 8 if same_ast_function else 2
+    if line_diff > max_line_diff:
         return False
 
     body1 = issue1.get("body", "").strip()
@@ -1229,6 +1265,9 @@ def _are_duplicate_issues(issue1: dict, issue2: dict) -> bool:
 
     if line_diff == 2 and same_reported_category:
         return len(inter) >= 3 and overlap >= 0.50
+
+    if line_diff > 2 and same_ast_function and same_category:
+        return len(inter) >= 3 and overlap >= 0.55
 
     if line_diff == 0:
         return len(inter) >= 3 and overlap >= 0.55
@@ -1311,7 +1350,10 @@ def _merge_duplicate_issues(issue1: dict, issue2: dict) -> dict:
     }
 
 
-def _semantic_deduplicate_issues(issues: list) -> list:
+def _semantic_deduplicate_issues(
+    issues: list,
+    structure: dict | None = None,
+) -> list:
     if not isinstance(issues, list):
         return []
 
@@ -1329,7 +1371,7 @@ def _semantic_deduplicate_issues(issues: list) -> list:
             continue
         merged = False
         for idx, existing in enumerate(unique):
-            if _are_duplicate_issues(existing, issue):
+            if _are_duplicate_issues(existing, issue, structure=structure):
                 unique[idx] = _merge_duplicate_issues(existing, issue)
                 merged = True
                 break
@@ -1395,7 +1437,7 @@ def _call_model_for_prompt(
 
     payload = {
         "model": MODEL,
-        "temperature": 0.1,
+        "temperature": 0.0,
         "max_tokens": 8192,
         "stream": False,
         "response_format": {"type": "json_object"},
@@ -1542,6 +1584,97 @@ def _call_model_for_prompt(
         return _parse_json_response(repair_raw)
 
 
+_DEFAULT_MIN_REVIEW_CONFIDENCE = 0.70
+
+CRITIC_PROMPT = (
+    "You are an adversarial code-review verifier. You will receive a pull "
+    "request diff and a JSON array of candidate findings.\n"
+    "Your job is to stabilize precision:\n"
+    "1. Keep ONLY findings that are demonstrably true in the diff and "
+    "represent real bugs, security vulnerabilities, or reliability defects.\n"
+    "2. Drop speculative, stylistic, or unsupported findings.\n"
+    "3. Merge any remaining duplicate findings that describe the same root "
+    "cause, keeping the highest severity and most accurate added line.\n"
+    "Return ONLY valid JSON matching the exact schema "
+    '{"summary": "...", "issues": [...]} with no markdown fences.'
+)
+
+
+def _min_confidence_threshold() -> float:
+    raw = os.environ.get("MIN_REVIEW_CONFIDENCE", "").strip()
+    if not raw:
+        return _DEFAULT_MIN_REVIEW_CONFIDENCE
+    try:
+        value = float(raw)
+    except ValueError:
+        return _DEFAULT_MIN_REVIEW_CONFIDENCE
+    if 0.0 <= value <= 1.0:
+        return value
+    return _DEFAULT_MIN_REVIEW_CONFIDENCE
+
+
+def _filter_and_sort_issues(
+    issues: list,
+    files: list | None = None,
+) -> list:
+    threshold = _min_confidence_threshold()
+    file_order = {}
+    if isinstance(files, list):
+        for idx, file in enumerate(files):
+            if isinstance(file, dict) and file.get("path") not in file_order:
+                file_order[file.get("path")] = idx
+
+    filtered = []
+    for issue in issues:
+        try:
+            conf = float(issue.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            conf = 0.0
+        if conf >= threshold:
+            filtered.append(issue)
+    return sorted(
+        filtered,
+        key=lambda item: (
+            file_order.get(item.get("path", ""), len(file_order)),
+            str(item.get("path", "")),
+            int(item.get("line", 0)) if isinstance(item.get("line"), int) else 0,
+            str(item.get("category", "")),
+            -SEVERITY_ORDER.get(str(item.get("severity", "info")), 0),
+            str(item.get("explanation", "")),
+        ),
+    )
+
+
+def _run_critic_pass(
+    issues: list,
+    files: list,
+    headers: dict,
+    budget_tracker: dict,
+) -> list:
+    if not issues or budget_tracker["calls"] >= budget_tracker["max_calls"]:
+        return issues
+    diff_text = "\n\n".join(
+        f"--- FILE: {f['path']} ---\n{f['patch']}"
+        for f in files
+        if f.get("patch")
+    )
+    if len(diff_text) > 25000:
+        diff_text = diff_text[:25000] + "\n\n[Diff truncated for critic pass]"
+    critic_input = (
+        f"{diff_text}\n\n"
+        "CANDIDATE FINDINGS JSON:\n"
+        f"{json.dumps(issues, ensure_ascii=True)}"
+    )
+    try:
+        critic_review = _call_model_for_prompt(
+            CRITIC_PROMPT, critic_input, headers, budget_tracker
+        )
+        validated = validate_review(critic_review, files)
+        return validated["issues"]
+    except (NVIDIAResponseTruncatedError, ReviewValidationError):
+        return issues
+
+
 def _run_single_pass_review(chunks: list, headers: dict) -> dict:
     all_issues = []
     summaries = []
@@ -1564,7 +1697,10 @@ def _run_single_pass_review(chunks: list, headers: dict) -> dict:
 
     return {
         "summary": " ".join(summaries),
-        "issues": _deduplicate_issues(all_issues),
+        "issues": _filter_and_sort_issues(
+            _deduplicate_issues(all_issues),
+            files=[f for chunk in chunks for f in chunk],
+        ),
     }
 
 
@@ -1658,8 +1794,12 @@ def _run_multi_pass_review(files: list, chunks: list, headers: dict) -> dict:
                 "NVIDIA response was truncated."
             )
 
-    # Pass 5: Synthesis & Semantic Deduplication
-    deduped_issues = _semantic_deduplicate_issues(all_issues)
+    # Pass 5: Synthesis, Semantic Deduplication & Optional Critic Verification
+    deduped_issues = _semantic_deduplicate_issues(all_issues, structure=structure)
+    if os.environ.get("ENABLE_CRITIC_PASS", "false").strip().lower() in ("true", "1", "yes"):
+        deduped_issues = _run_critic_pass(deduped_issues, files, headers, budget_tracker)
+        deduped_issues = _semantic_deduplicate_issues(deduped_issues, structure=structure)
+    deduped_issues = _filter_and_sort_issues(deduped_issues, files=files)
 
     combined_summary = " ".join(summaries).strip()
     if not combined_summary:

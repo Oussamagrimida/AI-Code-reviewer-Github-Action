@@ -515,3 +515,101 @@ def test_structured_stage_logs_appear_in_stdout(
     assert "test execution" in stage_names or "basic validation" in stage_names
     assert "independent verification" in stage_names
     assert "commit preparation" in stage_names
+
+
+
+# ---------------------------------------------------------------------------
+# Test: AgentLoopError circuit breaker rolls back and reports cleanly
+# ---------------------------------------------------------------------------
+
+def test_agent_loop_error_rolls_back_and_reports_circuit_breaker(
+    git_repo, monkeypatch, capsys
+):
+    comments = []
+    _prepare(git_repo, monkeypatch, comments=comments)
+
+    class LoopingAgent:
+        def __init__(self, root):
+            self.root = root
+
+        def invoke(self, payload, **kwargs):
+            (Path(self.root) / "tracked.txt").write_text(
+                "partial edit\n", encoding="utf-8"
+            )
+            raise fixer.AgentLoopError(
+                "Agent hit 3 consecutive tool errors without progress."
+            )
+
+    monkeypatch.setattr(
+        fixer, "build_agent", lambda allowed, root: LoopingAgent(root)
+    )
+    monkeypatch.setattr(
+        fixer,
+        "run_test_command",
+        lambda *args, **kwargs: pytest.fail("Tests must not run after AgentLoopError"),
+    )
+    monkeypatch.setattr(
+        fixer,
+        "commit_and_push",
+        lambda *args, **kwargs: pytest.fail("Must not push after AgentLoopError"),
+    )
+
+    fixer.main()
+
+    out = capsys.readouterr().out
+    assert "[stage=agent invocation]" in out
+    assert "[type=AgentLoopError]" in out
+    assert comments
+    assert "repeated failing tool calls" in comments[-1].lower()
+    assert fixer._git_status_entries() == []
+    assert (git_repo / "tracked.txt").read_bytes() == b"original\n"
+
+
+def test_finding_context_snippet_included_in_task_prompt(
+    git_repo, monkeypatch
+):
+    comments = []
+    captured_tasks = []
+    _prepare(git_repo, monkeypatch, comments=comments)
+
+    class CapturingAgent:
+        def __init__(self, root):
+            self.root = root
+
+        def invoke(self, payload, **kwargs):
+            captured_tasks.append(payload["messages"][0]["content"])
+            return {"messages": []}
+
+    monkeypatch.setattr(
+        fixer, "build_agent", lambda allowed, root: CapturingAgent(root)
+    )
+
+    fixer.main()
+
+    assert len(captured_tasks) == 1
+    assert "Code context around line 1:" in captured_tasks[0]
+    assert "L1: original" in captured_tasks[0]
+
+
+def test_tool_loop_callback_breaks_on_repeated_calls_and_errors():
+    cb = fixer._build_tool_loop_callback()
+    if cb is None:
+        pytest.skip("langchain_core is not installed in this environment")
+
+    # Consecutive errors reset on success, then trip at threshold.
+    cb.on_tool_end("Error: old_string not found")
+    cb.on_tool_end("Error: old_string not found")
+    cb.on_tool_end("Successfully updated file")
+    assert cb.consecutive_errors == 0
+
+    cb.on_tool_end("Error: old_string not found")
+    cb.on_tool_end("Error: old_string not found")
+    with pytest.raises(fixer.AgentLoopError):
+        cb.on_tool_end("Error: old_string not found")
+
+    # Repeated identical tool calls trip circuit breaker.
+    cb2 = fixer._build_tool_loop_callback()
+    for _ in range(fixer._MAX_CONSECUTIVE_TOOL_FAILURES):
+        cb2.on_tool_start({"name": "edit_file"}, '{"path": "a.py"}')
+    with pytest.raises(fixer.AgentLoopError):
+        cb2.on_tool_start({"name": "edit_file"}, '{"path": "a.py"}')

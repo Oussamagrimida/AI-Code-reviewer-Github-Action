@@ -60,6 +60,7 @@ runs:
         GITHUB_REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         ENABLE_MULTI_PASS: 'true'
+        ENABLE_CRITIC_PASS: 'true'
 
     - name: Install auto-fix dependencies
       if: inputs.enable-autofix == 'true' && steps.review.outputs.has_bugs == 'true'

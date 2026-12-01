@@ -2762,3 +2762,130 @@ class TestCallModelBudgetAndRepair:
         files = [{"path": "calc.py", "patch": self.DIFF}]
         with pytest.raises(ReviewValidationError, match="summary"):
             validate_review(raw_result, files)
+
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Stability Tests: Temperature=0.0, AST-Scoped Dedup, Confidence & Critic
+# ---------------------------------------------------------------------------
+
+class TestReviewStability:
+    def test_call_model_uses_zero_temperature(self, monkeypatch):
+        captured = {}
+
+        def capture(payload, headers, **kw):
+            captured["payload"] = payload
+            return _make_nvidia_response('{"summary": "ok", "issues": []}')
+
+        monkeypatch.setattr(llm_review, "_call_nvidia_with_retry", capture)
+        budget = {"calls": 0, "max_calls": 16}
+        llm_review._call_model_for_prompt(
+            llm_review.SYSTEM_PROMPT, "@@ -1 +1 @@\n+x = 1", {"Authorization": "Bearer t"}, budget
+        )
+        assert captured["payload"]["temperature"] == 0.0
+
+    def test_ast_scoped_dedup_merges_same_function_line_drift(self):
+        structure = {
+            "files_info": {
+                "calc.py": {
+                    "function_ranges": [(10, 25, "divide"), (30, 45, "add")],
+                }
+            }
+        }
+        issue_a = {
+            "path": "calc.py",
+            "line": 11,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.90,
+            "body": "divide() does not guard against zero divisor b.",
+            "explanation": "divide() performs a / b without checking if b == 0.",
+            "impact": "Raises ZeroDivisionError.",
+            "remediation": "Check if b == 0 before dividing.",
+        }
+        issue_b = {
+            "path": "calc.py",
+            "line": 16,
+            "category": "correctness",
+            "severity": "critical",
+            "confidence": 0.95,
+            "body": "Zero divisor b is unchecked in divide().",
+            "explanation": "divide() performs division without checking whether b == 0.",
+            "impact": "ZeroDivisionError crash.",
+            "remediation": "Raise ValueError when b == 0.",
+        }
+        deduped = llm_review._semantic_deduplicate_issues(
+            [issue_a, issue_b], structure=structure
+        )
+        assert len(deduped) == 1
+        assert deduped[0]["severity"] == "critical"
+
+        # Different AST functions must NOT be merged even with similar wording
+        issue_other_fn = dict(issue_b, line=35)
+        not_merged = llm_review._semantic_deduplicate_issues(
+            [issue_a, issue_other_fn], structure=structure
+        )
+        assert len(not_merged) == 2
+
+    def test_filter_and_sort_issues_enforces_confidence_floor_and_order(self, monkeypatch):
+        monkeypatch.delenv("MIN_REVIEW_CONFIDENCE", raising=False)
+        issues = [
+            {"path": "b.py", "line": 10, "category": "correctness", "severity": "medium", "confidence": 0.80, "explanation": "z"},
+            {"path": "a.py", "line": 20, "category": "security", "severity": "high", "confidence": 0.55, "explanation": "low conf"},
+            {"path": "a.py", "line": 5, "category": "correctness", "severity": "high", "confidence": 0.90, "explanation": "first"},
+        ]
+        result = llm_review._filter_and_sort_issues(issues)
+        assert len(result) == 2
+        assert [(r["path"], r["line"]) for r in result] == [("a.py", 5), ("b.py", 10)]
+
+    def test_multi_pass_with_critic_pass_filters_and_respects_budget(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+        monkeypatch.setenv("ENABLE_MULTI_PASS", "true")
+        monkeypatch.setenv("ENABLE_CRITIC_PASS", "true")
+
+        diff_files = [
+            {
+                "path": "calc.py",
+                "patch": "@@ -1,2 +1,4 @@\n+def div(a, b):\n+    return a / b\n",
+            }
+        ]
+        real_issue = {
+            "path": "calc.py",
+            "line": 2,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.92,
+            "explanation": "div() does not check for b == 0.",
+            "impact": "ZeroDivisionError.",
+            "remediation": "Guard against b == 0.",
+        }
+        noisy_issue = {
+            "path": "calc.py",
+            "line": 1,
+            "category": "style",
+            "severity": "info",
+            "confidence": 0.75,
+            "explanation": "Consider adding a docstring.",
+            "impact": "Minor.",
+            "remediation": "Add docstring.",
+        }
+        calls = []
+
+        def fake_post(payload, headers, **kw):
+            calls.append(payload)
+            sys_prompt = payload["messages"][0]["content"]
+            if sys_prompt == llm_review.CRITIC_PROMPT:
+                return _make_nvidia_response(
+                    json.dumps({"summary": "Verified.", "issues": [real_issue]})
+                )
+            if sys_prompt == llm_review.CORRECTNESS_PROMPT:
+                return _make_nvidia_response(
+                    json.dumps({"summary": "Correctness.", "issues": [real_issue, noisy_issue]})
+                )
+            return _make_nvidia_response(json.dumps({"summary": "Sec.", "issues": []}))
+
+        monkeypatch.setattr(llm_review, "_call_nvidia_with_retry", fake_post)
+        result = llm_review.review_diff(diff_files, multi_pass=True)
+        assert len(calls) == 3
+        assert len(result["issues"]) == 1
+        assert result["issues"][0]["line"] == 2
