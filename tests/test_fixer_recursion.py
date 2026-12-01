@@ -190,6 +190,7 @@ def git_repo(tmp_path, monkeypatch):
     _git(repo, "add", "--", "tracked.txt")
     _git(repo, "commit", "-m", "init")
     monkeypatch.chdir(repo)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(repo))
     return repo
 
 
