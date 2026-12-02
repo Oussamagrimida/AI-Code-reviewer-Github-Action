@@ -24,7 +24,7 @@ inputs:
       ["python", "-m", "pytest", "-q"]. No shell is used. When omitted,
       auto-fix operates in Mode 2 with basic deterministic syntax validation.
     required: false
-    default: ''
+    default: '["python", "-m", "pytest", "-q"]'
   allow-unverified-push:
     description: >
       If "true" and no test-command is configured, allows committing and
@@ -33,9 +33,9 @@ inputs:
     required: false
     default: 'false'
   max-fix-attempts:
-    description: 'Maximum number of fix-and-test attempts (1-5; default 2).'
+    description: 'Maximum number of fix-and-test attempts (1-5; default 3).'
     required: false
-    default: '2'
+    default: '3'
 
 
 runs:
@@ -60,7 +60,7 @@ runs:
         GITHUB_REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         ENABLE_MULTI_PASS: 'true'
-        ENABLE_CRITIC_PASS: 'true'
+        ENABLE_CRITIC_PASS: 'false'
 
     - name: Install auto-fix dependencies
       if: inputs.enable-autofix == 'true' && steps.review.outputs.has_bugs == 'true'

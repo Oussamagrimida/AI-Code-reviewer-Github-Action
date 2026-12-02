@@ -2828,6 +2828,10 @@ class TestReviewStability:
         assert len(not_merged) == 2
 
     def test_filter_and_sort_issues_enforces_confidence_floor_and_order(self, monkeypatch):
+        # Default threshold is now 0.50: borderline findings (confidence
+        # 0.5-0.69) are kept so the reviewer does not miss real defects.
+        # Lower-confidence findings are still dropped at runtime; this test
+        # pins the default floor and the ordering contract.
         monkeypatch.delenv("MIN_REVIEW_CONFIDENCE", raising=False)
         issues = [
             {"path": "b.py", "line": 10, "category": "correctness", "severity": "medium", "confidence": 0.80, "explanation": "z"},
@@ -2835,13 +2839,18 @@ class TestReviewStability:
             {"path": "a.py", "line": 5, "category": "correctness", "severity": "high", "confidence": 0.90, "explanation": "first"},
         ]
         result = llm_review._filter_and_sort_issues(issues)
-        assert len(result) == 2
-        assert [(r["path"], r["line"]) for r in result] == [("a.py", 5), ("b.py", 10)]
+        assert len(result) == 3
+        assert [(r["path"], r["line"]) for r in result] == [("a.py", 5), ("a.py", 20), ("b.py", 10)]
 
     def test_multi_pass_with_critic_pass_filters_and_respects_budget(self, monkeypatch):
+        # The adversarial critic pass was removed to stabilize the review and
+        # improve defect recall. This test verifies the multi-pass
+        # correctness + security/reliability pipeline still filters
+        # low-quality findings (the 'style' category is not a valid review
+        # category and is rejected by validate_review).
         monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
         monkeypatch.setenv("ENABLE_MULTI_PASS", "true")
-        monkeypatch.setenv("ENABLE_CRITIC_PASS", "true")
+        monkeypatch.delenv("ENABLE_CRITIC_PASS", raising=False)
 
         diff_files = [
             {
@@ -2874,10 +2883,6 @@ class TestReviewStability:
         def fake_post(payload, headers, **kw):
             calls.append(payload)
             sys_prompt = payload["messages"][0]["content"]
-            if sys_prompt == llm_review.CRITIC_PROMPT:
-                return _make_nvidia_response(
-                    json.dumps({"summary": "Verified.", "issues": [real_issue]})
-                )
             if sys_prompt == llm_review.CORRECTNESS_PROMPT:
                 return _make_nvidia_response(
                     json.dumps({"summary": "Correctness.", "issues": [real_issue, noisy_issue]})
@@ -2886,7 +2891,10 @@ class TestReviewStability:
 
         monkeypatch.setattr(llm_review, "_call_nvidia_with_retry", fake_post)
         result = llm_review.review_diff(diff_files, multi_pass=True)
-        assert len(calls) == 3
+        # Multi-pass now runs exactly 2 primary passes: correctness + security.
+        assert len(calls) == 2
+        # The noisy 'style' finding is discarded by schema validation; only
+        # the real correctness finding survives.
         assert len(result["issues"]) == 1
         assert result["issues"][0]["line"] == 2
 

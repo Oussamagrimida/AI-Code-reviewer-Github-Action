@@ -1584,20 +1584,11 @@ def _call_model_for_prompt(
         return _parse_json_response(repair_raw)
 
 
-_DEFAULT_MIN_REVIEW_CONFIDENCE = 0.70
-
-CRITIC_PROMPT = (
-    "You are an adversarial code-review verifier. You will receive a pull "
-    "request diff and a JSON array of candidate findings.\n"
-    "Your job is to stabilize precision:\n"
-    "1. Keep ONLY findings that are demonstrably true in the diff and "
-    "represent real bugs, security vulnerabilities, or reliability defects.\n"
-    "2. Drop speculative, stylistic, or unsupported findings.\n"
-    "3. Merge any remaining duplicate findings that describe the same root "
-    "cause, keeping the highest severity and most accurate added line.\n"
-    "Return ONLY valid JSON matching the exact schema "
-    '{"summary": "...", "issues": [...]} with no markdown fences.'
-)
+# A finding must be at least this confident to be published to the review.
+# Lowered from 0.70 to 0.50 to improve recall for regression/benchmark
+# sweeps: missing a real defect is costlier than reviewing a borderline
+# finding. Override with MIN_REVIEW_CONFIDENCE if you need higher precision.
+_DEFAULT_MIN_REVIEW_CONFIDENCE = 0.50
 
 
 def _min_confidence_threshold() -> float:
@@ -1643,36 +1634,6 @@ def _filter_and_sort_issues(
             str(item.get("explanation", "")),
         ),
     )
-
-
-def _run_critic_pass(
-    issues: list,
-    files: list,
-    headers: dict,
-    budget_tracker: dict,
-) -> list:
-    if not issues or budget_tracker["calls"] >= budget_tracker["max_calls"]:
-        return issues
-    diff_text = "\n\n".join(
-        f"--- FILE: {f['path']} ---\n{f['patch']}"
-        for f in files
-        if f.get("patch")
-    )
-    if len(diff_text) > 25000:
-        diff_text = diff_text[:25000] + "\n\n[Diff truncated for critic pass]"
-    critic_input = (
-        f"{diff_text}\n\n"
-        "CANDIDATE FINDINGS JSON:\n"
-        f"{json.dumps(issues, ensure_ascii=True)}"
-    )
-    try:
-        critic_review = _call_model_for_prompt(
-            CRITIC_PROMPT, critic_input, headers, budget_tracker
-        )
-        validated = validate_review(critic_review, files)
-        return validated["issues"]
-    except (NVIDIAResponseTruncatedError, ReviewValidationError):
-        return issues
 
 
 def _run_single_pass_review(chunks: list, headers: dict) -> dict:
@@ -1794,11 +1755,8 @@ def _run_multi_pass_review(files: list, chunks: list, headers: dict) -> dict:
                 f"{exc}"
             )
 
-    # Pass 5: Synthesis, Semantic Deduplication & Optional Critic Verification
+    # Pass 5: Synthesis and Semantic Deduplication
     deduped_issues = _semantic_deduplicate_issues(all_issues, structure=structure)
-    if os.environ.get("ENABLE_CRITIC_PASS", "false").strip().lower() in ("true", "1", "yes"):
-        deduped_issues = _run_critic_pass(deduped_issues, files, headers, budget_tracker)
-        deduped_issues = _semantic_deduplicate_issues(deduped_issues, structure=structure)
     deduped_issues = _filter_and_sort_issues(deduped_issues, files=files)
 
     combined_summary = " ".join(summaries).strip()
