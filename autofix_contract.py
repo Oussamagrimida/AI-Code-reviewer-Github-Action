@@ -79,27 +79,72 @@ def _finding_id(issue: dict) -> str:
     return f"finding-{digest}"
 
 
-def _is_fixable_finding(issue: dict) -> bool:
+def _classify_finding_eligibility(
+    issue,
+    root_dir: str = None,
+    check_path: bool = True,
+) -> str | None:
+    """Return None if ``issue`` is eligible for Auto-Fix, or its exclusion reason."""
     if not isinstance(issue, dict):
-        return False
+        return "invalid_shape"
+    category = issue.get("category")
+    severity = issue.get("severity")
     confidence = issue.get("confidence")
-    return (
-        isinstance(issue.get("category"), str)
-        and issue["category"] in _AUTOFIX_CATEGORIES
-        and isinstance(issue.get("severity"), str)
-        and issue["severity"] in _AUTOFIX_SEVERITIES
-        and isinstance(confidence, (int, float))
-        and not isinstance(confidence, bool)
-        and AUTOFIX_MIN_CONFIDENCE <= confidence <= 1
-        and isinstance(issue.get("line"), int)
-        and not isinstance(issue.get("line"), bool)
-        and issue["line"] > 0
-        and all(
+    line = issue.get("line")
+    if not isinstance(category, str) or category not in _AUTOFIX_CATEGORIES:
+        return "ineligible_category"
+    if not isinstance(severity, str) or severity not in _AUTOFIX_SEVERITIES:
+        return "ineligible_severity"
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not (0 <= confidence <= 1)
+        or not isinstance(line, int)
+        or isinstance(line, bool)
+        or line <= 0
+        or not all(
             isinstance(issue.get(field), str) and issue[field].strip()
             for field in ("path", "body", "explanation", "remediation")
         )
-        and isinstance(issue.get("impact"), str)
-    )
+        or not isinstance(issue.get("impact"), str)
+    ):
+        return "invalid_shape"
+    if confidence < AUTOFIX_MIN_CONFIDENCE:
+        return "below_confidence"
+    if check_path and not is_authorized_path(issue["path"], root_dir):
+        return "unauthorized_path"
+    return None
+
+
+def _is_fixable_finding(issue: dict) -> bool:
+    return _classify_finding_eligibility(issue, check_path=False) is None
+
+
+def summarize_autofix_exclusions(issues: list, root_dir: str = None) -> dict:
+    """Count why review findings are eligible or excluded from Auto-Fix.
+
+    Does not inspect or return finding text, so the summary is safe to log.
+    """
+    if not isinstance(issues, list):
+        raise FindingContractError("validated findings must be an array")
+
+    counts = {
+        "eligible": 0,
+        "excluded": 0,
+        "below_confidence": 0,
+        "ineligible_category": 0,
+        "ineligible_severity": 0,
+        "unauthorized_path": 0,
+        "invalid_shape": 0,
+    }
+    for issue in issues:
+        reason = _classify_finding_eligibility(issue, root_dir=root_dir)
+        if reason is None:
+            counts["eligible"] += 1
+        else:
+            counts["excluded"] += 1
+            counts[reason] += 1
+    return counts
 
 
 def build_autofix_findings(issues: list, root_dir: str = None) -> list:
@@ -108,9 +153,7 @@ def build_autofix_findings(issues: list, root_dir: str = None) -> list:
 
     findings = []
     for issue in issues:
-        if not _is_fixable_finding(issue):
-            continue
-        if not is_authorized_path(issue["path"], root_dir):
+        if _classify_finding_eligibility(issue, root_dir=root_dir) is not None:
             continue
         finding = {
             field: issue[field]

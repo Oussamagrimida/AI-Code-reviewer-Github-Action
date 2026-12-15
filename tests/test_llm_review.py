@@ -2931,3 +2931,95 @@ class TestReviewStability:
         result = llm_review.review_diff(diff_files, multi_pass=True)
         assert len(result["issues"]) == 1
         assert result["issues"][0]["path"] == "a.py"
+
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Regression Tests: Explicit Diff Line-Number Annotation
+# ---------------------------------------------------------------------------
+
+class TestDiffLineNumberAnnotation:
+    def test_annotates_mixed_context_removed_and_added_lines(self):
+        patch = (
+            "@@ -10,4 +10,4 @@ def compute(x):\n"
+            " total = x\n"
+            "-return total - 1\n"
+            "+return total + 1\n"
+            " # end\n"
+        )
+        annotated = llm_review._annotate_patch_with_line_numbers(patch)
+        lines = annotated.splitlines()
+        assert lines[0] == "@@ -10,4 +10,4 @@ def compute(x):"
+        assert lines[1] == "[ctx L10]  total = x"
+        assert lines[2] == "[removed] -return total - 1"
+        assert lines[3] == "[L11] +return total + 1"
+        assert lines[4] == "[ctx L12]  # end"
+
+    def test_annotates_multiple_hunks_and_resets_counter(self):
+        patch = (
+            "@@ -1,2 +1,3 @@\n"
+            " def a():\n"
+            "+    return 1\n"
+            " \n"
+            "@@ -20,2 +21,2 @@\n"
+            "-    return x - y\n"
+            "+    return x + y\n"
+            " pass\n"
+        )
+        annotated = llm_review._annotate_patch_with_line_numbers(patch)
+        assert "[ctx L1]  def a():" in annotated
+        assert "[L2] +    return 1" in annotated
+        assert "[removed] -    return x - y" in annotated
+        assert "[L21] +    return x + y" in annotated
+        assert "[ctx L22]  pass" in annotated
+
+    def test_removed_line_not_numbered_and_strict_validation_kept(self):
+        patch = (
+            "@@ -5,3 +5,2 @@\n"
+            " def avg(xs):\n"
+            "-    if not xs: raise ValueError()\n"
+            "     return sum(xs) / len(xs)\n"
+        )
+        annotated = llm_review._annotate_patch_with_line_numbers(patch)
+        assert "[removed] -    if not xs: raise ValueError()" in annotated
+        assert "[L6]" not in annotated
+        files = [{"path": "metrics.py", "patch": patch}]
+        review = {
+            "summary": "Missing empty guard.",
+            "issues": [
+                {
+                    "path": "metrics.py",
+                    "line": 6,
+                    "category": "edge_case",
+                    "severity": "high",
+                    "confidence": 0.9,
+                    "explanation": "ZeroDivisionError on empty list.",
+                    "impact": "Crash.",
+                    "remediation": "Guard empty list.",
+                }
+            ],
+        }
+        # Strict validation must still discard findings not on an added (+) line.
+        validated = validate_review(review, files)
+        assert validated["issues"] == []
+
+    def test_multi_pass_sends_annotated_diff_to_model(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+        monkeypatch.setenv("ENABLE_MULTI_PASS", "true")
+        captured_prompts = []
+
+        def fake_post(payload, headers, **kw):
+            captured_prompts.append(payload["messages"][1]["content"])
+            return _make_nvidia_response('{"summary": "Ok.", "issues": []}')
+
+        monkeypatch.setattr(llm_review, "_call_nvidia_with_retry", fake_post)
+        files = [
+            {
+                "path": "calc.py",
+                "patch": "@@ -1,1 +1,2 @@\n def f(x):\n+    return x\n",
+            }
+        ]
+        llm_review.review_diff(files, multi_pass=True)
+        assert captured_prompts
+        assert "[L2] +    return x" in captured_prompts[0]
+        assert "[ctx L1]  def f(x):" in captured_prompts[0]

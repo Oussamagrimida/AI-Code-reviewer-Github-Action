@@ -13,8 +13,10 @@ import requests
 
 import llm_review
 from autofix_contract import (
+    AUTOFIX_MIN_CONFIDENCE,
     build_autofix_findings,
     serialize_autofix_findings,
+    summarize_autofix_exclusions,
 )
 
 GITHUB_API = "https://api.github.com"
@@ -410,7 +412,21 @@ def write_github_outputs(review: dict):
     auto-fix step through GitHub Actions outputs.
     """
 
-    fixable = build_autofix_findings(review.get("issues", []))
+    issues = review.get("issues", [])
+    fixable = build_autofix_findings(issues)
+    if issues:
+        exclusion_summary = summarize_autofix_exclusions(issues)
+        if exclusion_summary["excluded"]:
+            reasons = ", ".join(
+                f"{key}={value}"
+                for key, value in exclusion_summary.items()
+                if key not in ("eligible", "excluded") and value
+            )
+            print(
+                f"Auto-fix eligibility: {exclusion_summary['eligible']} eligible, "
+                f"{exclusion_summary['excluded']} excluded "
+                f"(threshold confidence >= {AUTOFIX_MIN_CONFIDENCE:.2f}; {reasons})."
+            )
 
     gh_output_path = os.environ.get("GITHUB_OUTPUT")
 

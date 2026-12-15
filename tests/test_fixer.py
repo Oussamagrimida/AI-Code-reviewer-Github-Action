@@ -2676,3 +2676,139 @@ def test_mode2_fix_rolled_back_on_syntax_failure(
     assert commits == []
     # Rollback happened: working tree should be clean
     assert not fixer.get_changed_files()
+
+
+
+def test_test_failure_diagnostics_logs_sanitized_bounded_output_and_rolls_back(
+    git_repo, monkeypatch, capsys
+):
+    token = "github_pat_for_diag_test_1234567890"
+    api_key = "nvapi-for-diag-test-abcdefghijkl"
+    comments = []
+    _prepare_main_test(git_repo, monkeypatch, token, comments)
+    monkeypatch.setenv("NVIDIA_API_KEY", api_key)
+    monkeypatch.setenv("AUTOFIX_MAX_ATTEMPTS", "1")
+
+    long_output = (
+        f"FAILED tests/test_calc.py::test_avg\n"
+        f"Authorization: Bearer secret-header-value\n"
+        f"token={token} API_KEY={api_key}\n"
+        f"url=https://user:pass@example.test/repo\n"
+        + ("line detail\n" * 300)
+    )
+    monkeypatch.setattr(
+        fixer,
+        "run_test_command",
+        lambda cmd: {
+            "passed": False,
+            "exit_code": 1,
+            "timed_out": False,
+            "output": long_output,
+        },
+    )
+
+    fixer.main()
+
+    out = capsys.readouterr().out
+    assert "Auto-fix test failure [attempt=1/1]" in out
+    assert "[exit_code=1]" in out
+    assert "[timed_out=False]" in out
+    assert "[files=tracked.txt]" in out
+    assert "patch_bytes=" in out
+    assert "FAILED tests/test_calc.py::test_avg" in out
+    assert "...[truncated]" in out
+    assert token not in out
+    assert api_key not in out
+    assert "secret-header-value" not in out
+    assert "user:pass@example.test" not in out
+    assert "Authorization: [redacted]" in out
+    assert "[redacted-url]" in out
+    assert fixer._git_status_entries() == []
+    assert (git_repo / "tracked.txt").read_text(encoding="utf-8") == "original\n"
+
+
+def test_test_failure_diagnostics_reports_timeout():
+    import io
+    from contextlib import redirect_stdout
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        fixer._log_test_failure_diagnostics(
+            2,
+            3,
+            {"exit_code": None, "timed_out": True, "output": ""},
+            ["a.py"],
+            "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n",
+            [],
+        )
+    out = buf.getvalue()
+    assert "[attempt=2/3]" in out
+    assert "[exit_code=None]" in out
+    assert "[timed_out=True]" in out
+    assert "[files=a.py]" in out
+    assert "+1/-1" in out
+    assert "(no test output)" in out
+
+
+def test_test_failure_diagnostics_neutralizes_workflow_commands_and_control_chars():
+    import io
+    from contextlib import redirect_stdout
+
+    malicious_output = (
+        "::warning::fake warning injected\n"
+        "  ::add-mask::injected-mask\r\n"
+        "FAILED tests/test_app.py::test_ok\x00\x07\x1b\n"
+    )
+    malicious_files = ["src/a.py\n::error::fake-file-error"]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        fixer._log_test_failure_diagnostics(
+            1,
+            3,
+            {"exit_code": 1, "timed_out": False, "output": malicious_output},
+            malicious_files,
+            "",
+            [],
+        )
+    out = buf.getvalue()
+    assert "\n::warning::" not in out
+    assert "::add-mask::" not in out
+    assert "::error::" not in out
+    assert "\x00" not in out
+    assert "\x07" not in out
+    assert "\x1b" not in out
+    assert "tests/test_app.py::test_ok" in out
+    assert "src/a.py : :error: :fake-file-error" in out
+
+
+def test_format_finding_context_targets_list_orders_not_patch_order():
+    filler = [f"    # filler line {i}" for i in range(60)]
+    source_lines = [
+        "def list_orders(orders, customer_id, status=None):",
+        "    filtered = [",
+        "        o for o in orders",
+        "        if o.customer_id == customer_id or (status is None or o.status == status)",
+        "    ]",
+        "    return filtered",
+        "",
+        "def _spacer():",
+        *filler,
+        "    return None",
+        "",
+        "def patch_order(order, changes):",
+        "    return replace(order, **changes)",
+    ]
+    source_bytes = ("\n".join(source_lines) + "\n").encode("utf-8")
+    finding = {
+        "path": "benchmark/orders.py",
+        "line": 4,
+    }
+    snippet = fixer._format_finding_context(
+        finding,
+        {"benchmark/orders.py": source_bytes},
+        context_lines=10,
+    )
+    assert "def list_orders(" in snippet
+    assert "L4:         if o.customer_id == customer_id or (status is None or o.status == status)" in snippet
+    assert "def patch_order(" not in snippet
+    assert "replace(order" not in snippet

@@ -1587,3 +1587,214 @@ def test_pr_without_changed_files_skips_model_and_publishes_output(
     review.main()
 
     assert "has_bugs=false" in output_file.read_text(encoding="utf-8")
+
+
+
+def test_write_github_outputs_reports_autofix_exclusions_without_leaking_text(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    import json
+
+    output_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
+    secret_text = "SENSITIVE_FINDING_DETAILS_XYZ"
+    review_result = {
+        "summary": "Review completed.",
+        "issues": [
+            {
+                "path": "src/app.py",
+                "line": 10,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.90,
+                "body": "Eligible bug fix.",
+                "explanation": "Eligible bug fix.",
+                "impact": "Wrong output.",
+                "remediation": "Fix operator.",
+            },
+            {
+                "path": "src/app.py",
+                "line": 20,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.65,
+                "body": secret_text,
+                "explanation": secret_text,
+                "impact": "Possible edge case.",
+                "remediation": "Check input.",
+            },
+            {
+                "path": ".github/workflows/ci.yml",
+                "line": 5,
+                "category": "security",
+                "severity": "high",
+                "confidence": 0.95,
+                "body": "Workflow issue.",
+                "explanation": "Workflow issue.",
+                "impact": "CI risk.",
+                "remediation": "Pin action.",
+            },
+        ],
+    }
+
+    review.write_github_outputs(review_result)
+
+    out = capsys.readouterr().out
+    assert "Auto-fix eligibility: 1 eligible, 2 excluded" in out
+    assert "threshold confidence >= 0.80" in out
+    assert "below_confidence=1" in out
+    assert "unauthorized_path=1" in out
+    assert secret_text not in out
+
+    content = output_file.read_text(encoding="utf-8")
+    assert "has_bugs=true" in content
+    autofix_line = next(
+        line for line in content.splitlines()
+        if line.startswith("autofix_findings=")
+    )
+    findings = json.loads(autofix_line.split("=", 1)[1])
+    assert len(findings) == 1
+    assert findings[0]["line"] == 10
+    assert findings[0]["confidence"] == 0.90
+
+
+def test_summarize_autofix_exclusions_counts_all_reasons():
+    issues = [
+        "not-a-dict",
+        {
+            "path": "src/a.py",
+            "line": 1,
+            "category": "missing_test",
+            "severity": "medium",
+            "confidence": 0.95,
+            "body": "b",
+            "explanation": "e",
+            "impact": "",
+            "remediation": "r",
+        },
+        {
+            "path": "src/b.py",
+            "line": 2,
+            "category": "correctness",
+            "severity": "low",
+            "confidence": 0.95,
+            "body": "b",
+            "explanation": "e",
+            "impact": "",
+            "remediation": "r",
+        },
+        {
+            "path": "src/c.py",
+            "line": 3,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.80,
+            "body": "b",
+            "explanation": "e",
+            "impact": "",
+            "remediation": "r",
+        },
+    ]
+    counts = review.summarize_autofix_exclusions(issues)
+    assert counts == {
+        "eligible": 1,
+        "excluded": 3,
+        "below_confidence": 0,
+        "ineligible_category": 1,
+        "ineligible_severity": 1,
+        "unauthorized_path": 0,
+        "invalid_shape": 1,
+    }
+
+
+
+def test_autofix_eligibility_summary_matches_build_autofix_findings():
+    from autofix_contract import build_autofix_findings, summarize_autofix_exclusions
+
+    issues = [
+        {
+            "path": "src/ok_boundary.py",
+            "line": 5,
+            "category": "correctness",
+            "severity": "medium",
+            "confidence": 0.80,
+            "body": "Boundary confidence.",
+            "explanation": "Boundary confidence.",
+            "impact": "",
+            "remediation": "Fix it.",
+        },
+        {
+            "path": "src/below_threshold.py",
+            "line": 6,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.79,
+            "body": "Below threshold.",
+            "explanation": "Below threshold.",
+            "impact": "",
+            "remediation": "Fix it.",
+        },
+        {
+            "path": "src/bad_cat.py",
+            "line": 7,
+            "category": "missing_test",
+            "severity": "high",
+            "confidence": 0.95,
+            "body": "Missing test.",
+            "explanation": "Missing test.",
+            "impact": "",
+            "remediation": "Add test.",
+        },
+        {
+            "path": "src/bad_sev.py",
+            "line": 8,
+            "category": "correctness",
+            "severity": "info",
+            "confidence": 0.95,
+            "body": "Info only.",
+            "explanation": "Info only.",
+            "impact": "",
+            "remediation": "Optional.",
+        },
+        {
+            "path": ".github/workflows/ci.yml",
+            "line": 9,
+            "category": "security",
+            "severity": "critical",
+            "confidence": 0.99,
+            "body": "Unauthorized path.",
+            "explanation": "Unauthorized path.",
+            "impact": "CI.",
+            "remediation": "Update manually.",
+        },
+        {
+            "path": "src/bad_shape.py",
+            "line": 0,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.90,
+            "body": "Bad line.",
+            "explanation": "Bad line.",
+            "impact": "",
+            "remediation": "Fix.",
+        },
+        "not-a-dict",
+    ]
+
+    summary = summarize_autofix_exclusions(issues)
+    built = build_autofix_findings(issues)
+
+    assert summary == {
+        "eligible": 1,
+        "excluded": 6,
+        "below_confidence": 1,
+        "ineligible_category": 1,
+        "ineligible_severity": 1,
+        "unauthorized_path": 1,
+        "invalid_shape": 2,
+    }
+    assert summary["eligible"] == len(built)
+    assert built[0]["path"] == "src/ok_boundary.py"
+    assert built[0]["confidence"] == 0.80

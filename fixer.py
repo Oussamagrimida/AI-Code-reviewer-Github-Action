@@ -2030,8 +2030,68 @@ def _attempt_failure_text(result: dict, attempt: int) -> str:
     )
 
 
+_MAX_TEST_FAILURE_LOG_CHARS = 1500
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WORKFLOW_COMMAND_LINE_RE = re.compile(r"(?m)^([ \t]*)::")
+
+
 def _redact_test_output(output: str, secrets: list) -> str:
     return _redact_sensitive_text(output, secrets)
+
+
+def _neutralize_log_text(text: str) -> str:
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    return _WORKFLOW_COMMAND_LINE_RE.sub(r"\1: :", cleaned)
+
+
+def _sanitize_log_filename(path: str) -> str:
+    cleaned = str(path).replace("\r", " ").replace("\n", " ")
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    cleaned = cleaned.replace("::", ": :")
+    return cleaned
+
+
+def _log_test_failure_diagnostics(
+    attempt: int,
+    max_attempts: int,
+    result: dict,
+    changed_files: list,
+    patch: str,
+    secrets: list,
+):
+    patch_text = patch or ""
+    patch_bytes = len(patch_text.encode("utf-8"))
+    added = 0
+    removed = 0
+    for line in patch_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    files_summary = (
+        ", ".join(_sanitize_log_filename(p) for p in changed_files)
+        if changed_files
+        else "(none)"
+    )
+    redacted_output = _redact_test_output(
+        str(result.get("output", "")), secrets
+    )
+    redacted_output = _neutralize_log_text(redacted_output).strip()
+    if len(redacted_output) > _MAX_TEST_FAILURE_LOG_CHARS:
+        redacted_output = (
+            redacted_output[:_MAX_TEST_FAILURE_LOG_CHARS] + "\n...[truncated]"
+        )
+    if not redacted_output:
+        redacted_output = "(no test output)"
+    print(
+        f"Auto-fix test failure [attempt={attempt}/{max_attempts}] "
+        f"[exit_code={result.get('exit_code')}] "
+        f"[timed_out={bool(result.get('timed_out'))}] "
+        f"[files={files_summary}] "
+        f"[patch_bytes={patch_bytes}, +{added}/-{removed}]:\n"
+        f"{redacted_output}"
+    )
 
 
 _AUTHORIZATION_HEADER_RE = re.compile(
@@ -2847,6 +2907,14 @@ def main():
         failure_result = dict(last_test_result)
         failure_result["output"] = _redact_test_output(
             failure_result["output"], [token, api_key]
+        )
+        _log_test_failure_diagnostics(
+            attempt,
+            max_attempts,
+            failure_result,
+            changed_files,
+            last_patch,
+            [token, api_key],
         )
         feedback = _attempt_failure_text(failure_result, attempt)
         try:

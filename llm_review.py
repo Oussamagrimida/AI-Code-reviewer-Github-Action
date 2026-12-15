@@ -98,7 +98,12 @@ structured issue in "issues"; do not report an actionable defect only in the
 summary.
 
 Before reporting a regression, compare the removed (-) code with the added (+)
-code. Verify that an added line causes the claimed behavior; a nearby changed
+code. Diff lines are prefixed with explicit markers: added lines show
+"[L<number>] +...", context lines show "[ctx L<number>] ...", and removed lines
+show "[removed] -...". Always use ONLY the exact integer <number> from an
+"[L<number>] +..." added line as the finding's "line" field. Never use a
+"[removed]" line or "[ctx L<number>]" line.
+Verify that an added line causes the claimed behavior; a nearby changed
 line is not sufficient evidence. Do not describe unchanged context as modified.
 When a regression is caused by deleted or replaced code, anchor it to the
 corresponding added replacement line using its new-file line number, not to the
@@ -1619,6 +1624,53 @@ def _filter_and_sort_issues(
     )
 
 
+def _annotate_patch_with_line_numbers(patch: str) -> str:
+    """Prefix unified diff lines with explicit new-file line numbers.
+
+    Added lines ('+') are prefixed with ``[L<n>] ``, context lines (' ') with
+    ``[ctx L<n>] ``, and removed lines ('-') with ``[removed] `` without
+    advancing the new-file line counter.
+    """
+    if not isinstance(patch, str) or not patch:
+        return patch or ""
+
+    annotated = []
+    new_line = None
+    for line in patch.splitlines():
+        header_match = HUNK_HEADER_RE.match(line)
+        if header_match:
+            new_line = int(header_match.group(3))
+            annotated.append(line)
+            continue
+        if (
+            new_line is None
+            or line.startswith("+++ ")
+            or line.startswith("--- ")
+            or line.startswith("\\")
+        ):
+            annotated.append(line)
+            continue
+        if line.startswith("+"):
+            annotated.append(f"[L{new_line}] {line}")
+            new_line += 1
+        elif line.startswith("-"):
+            annotated.append(f"[removed] {line}")
+        elif line.startswith(" "):
+            annotated.append(f"[ctx L{new_line}] {line}")
+            new_line += 1
+        else:
+            annotated.append(line)
+    return "\n".join(annotated)
+
+
+def _format_diff_for_prompt(files: list) -> str:
+    return "\n\n".join(
+        f"--- FILE: {f['path']} ---\n{_annotate_patch_with_line_numbers(f['patch'])}"
+        for f in files
+        if f.get("patch")
+    )
+
+
 def _run_single_pass_review(chunks: list, headers: dict) -> dict:
     all_issues = []
     summaries = []
@@ -1626,11 +1678,7 @@ def _run_single_pass_review(chunks: list, headers: dict) -> dict:
     budget_tracker = {"calls": 0, "max_calls": 16}
 
     for chunk in chunks:
-        diff_text = "\n\n".join(
-            f"--- FILE: {f['path']} ---\n{f['patch']}"
-            for f in chunk
-            if f.get("patch")
-        )
+        diff_text = _format_diff_for_prompt(chunk)
         if not diff_text.strip():
             continue
 
@@ -1659,11 +1707,7 @@ def _run_multi_pass_review(files: list, chunks: list, headers: dict) -> dict:
     budget_tracker = {"calls": 0, "max_calls": 16}
 
     for chunk_index, chunk in enumerate(chunks, start=1):
-        diff_text = "\n\n".join(
-            f"--- FILE: {f['path']} ---\n{f['patch']}"
-            for f in chunk
-            if f.get("patch")
-        )
+        diff_text = _format_diff_for_prompt(chunk)
         if not diff_text.strip():
             continue
 
@@ -1718,11 +1762,7 @@ def _run_multi_pass_review(files: list, chunks: list, headers: dict) -> dict:
 
     # Pass 4: Conditional Cross-File Analysis
     if structure["has_cross_file_relationships"] and len(files) > 1 and budget_tracker["calls"] < budget_tracker["max_calls"]:
-        cross_diff = "\n\n".join(
-            f"--- FILE: {f['path']} ---\n{f['patch']}"
-            for f in files
-            if f.get("patch")
-        )
+        cross_diff = _format_diff_for_prompt(files)
         if len(cross_diff) > 30000:
             cross_diff = cross_diff[:30000] + "\n\n[Diff truncated for cross-file scan]"
 
