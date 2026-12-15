@@ -1385,24 +1385,6 @@ def _semantic_deduplicate_issues(
 def _deduplicate_issues(issues: list) -> list:
     return _semantic_deduplicate_issues(issues)
 
-def review_diff(files: list) -> dict:
-    chunks = _split_diff_into_chunks(
-        files,
-        max_chars=20000,
-        max_files_per_chunk=2,
-    )
-
-    if not chunks:
-        return {
-            "summary": "No reviewable diff content was available.",
-            "issues": [],
-        }
-
-    api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
-    if not api_key:
-        raise NVIDIAAPIError(
-            "NVIDIA_API_KEY is not configured; cannot request a review."
-        )
 
 def _call_model_for_prompt(
     prompt: str,

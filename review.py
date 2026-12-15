@@ -188,8 +188,9 @@ def get_changed_files(
 
     files = []
     page = 1
+    max_pages = 30
 
-    while True:
+    while page <= max_pages:
         resp = github_get_with_retry(
             url,
             headers=gh_headers(token),

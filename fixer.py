@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -1937,7 +1938,6 @@ def _run_basic_validation(changed_files: list) -> dict:
                     "output": f"JSON syntax check failed for {path}: {e}",
                 }
         elif path.endswith((".js", ".mjs", ".cjs")):
-            import shutil
             node_bin = shutil.which("node")
             if node_bin:
                 try:
@@ -1972,7 +1972,6 @@ def _run_basic_validation(changed_files: list) -> dict:
                         "output": f"JavaScript syntax check failed for {path}:\n{err}",
                     }
         elif path.endswith(".php"):
-            import shutil
             php_bin = shutil.which("php")
             if php_bin:
                 try:
