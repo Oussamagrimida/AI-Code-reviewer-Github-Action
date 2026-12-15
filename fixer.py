@@ -1940,11 +1940,29 @@ def _run_basic_validation(changed_files: list) -> dict:
             import shutil
             node_bin = shutil.which("node")
             if node_bin:
-                res = subprocess.run(
-                    [node_bin, "--check", path],
-                    capture_output=True,
-                    text=True,
-                )
+                try:
+                    with tempfile.TemporaryDirectory(prefix="ai-autofix-check-") as home:
+                        res = subprocess.run(
+                            [node_bin, "--check", "--", path],
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                            env=_test_environment(home),
+                        )
+                except subprocess.TimeoutExpired:
+                    return {
+                        "passed": False,
+                        "exit_code": None,
+                        "timed_out": True,
+                        "output": f"JavaScript syntax check timed out for {path}.",
+                    }
+                except OSError as e:
+                    return {
+                        "passed": False,
+                        "exit_code": 1,
+                        "timed_out": False,
+                        "output": f"JavaScript syntax check failed to run for {path}: {e}",
+                    }
                 if res.returncode != 0:
                     err = res.stderr.strip() or res.stdout.strip()
                     return {
@@ -1957,11 +1975,29 @@ def _run_basic_validation(changed_files: list) -> dict:
             import shutil
             php_bin = shutil.which("php")
             if php_bin:
-                res = subprocess.run(
-                    [php_bin, "-l", path],
-                    capture_output=True,
-                    text=True,
-                )
+                try:
+                    with tempfile.TemporaryDirectory(prefix="ai-autofix-check-") as home:
+                        res = subprocess.run(
+                            [php_bin, "-l", "--", path],
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                            env=_test_environment(home),
+                        )
+                except subprocess.TimeoutExpired:
+                    return {
+                        "passed": False,
+                        "exit_code": None,
+                        "timed_out": True,
+                        "output": f"PHP syntax check timed out for {path}.",
+                    }
+                except OSError as e:
+                    return {
+                        "passed": False,
+                        "exit_code": 1,
+                        "timed_out": False,
+                        "output": f"PHP syntax check failed to run for {path}: {e}",
+                    }
                 if res.returncode != 0:
                     err = res.stderr.strip() or res.stdout.strip()
                     return {
@@ -1996,10 +2032,7 @@ def _attempt_failure_text(result: dict, attempt: int) -> str:
 
 
 def _redact_test_output(output: str, secrets: list) -> str:
-    for secret in secrets:
-        if secret:
-            output = output.replace(secret, "[redacted]")
-    return output
+    return _redact_sensitive_text(output, secrets)
 
 
 _AUTHORIZATION_HEADER_RE = re.compile(
@@ -2177,8 +2210,8 @@ def verify_fixes(
     }
 
 
-def _sanitize_agent_exception_message(message: str, secrets: list) -> str:
-    sanitized = message
+def _redact_sensitive_text(text: str, secrets: list) -> str:
+    sanitized = text
     for secret in secrets:
         if secret:
             sanitized = sanitized.replace(secret, "[redacted]")
@@ -2190,6 +2223,11 @@ def _sanitize_agent_exception_message(message: str, secrets: list) -> str:
         r"\1[redacted]", sanitized
     )
     sanitized = _TOKEN_FORMAT_RE.sub("[redacted]", sanitized)
+    return sanitized
+
+
+def _sanitize_agent_exception_message(message: str, secrets: list) -> str:
+    sanitized = _redact_sensitive_text(message, secrets)
     sanitized = " ".join(sanitized.split())
     if not sanitized:
         return "(no message)"

@@ -4,8 +4,9 @@ import json
 import re
 import time
 from collections.abc import Mapping
-
 import requests
+
+from autofix_contract import is_authorized_path
 
 
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
@@ -446,7 +447,7 @@ def _analyze_diff_structure(files: list) -> dict:
             imports = set()
 
             disk_content = None
-            if os.path.isfile(path):
+            if is_authorized_path(path) and os.path.isfile(path):
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as f:
                         disk_content = f.read()
