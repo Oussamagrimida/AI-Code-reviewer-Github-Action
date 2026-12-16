@@ -44,6 +44,8 @@ SEVERITY_ORDER = {
 ALLOWED_ISSUE_FIELDS = {
     "path",
     "line",
+    "diff_side",
+    "diff_line",
     "category",
     "severity",
     "confidence",
@@ -56,7 +58,6 @@ ALLOWED_ISSUE_FIELDS = {
 
 CORE_REQUIRED_FIELDS = {
     "path",
-    "line",
     "category",
     "severity",
     "confidence",
@@ -85,13 +86,14 @@ and continue after finding an issue. Report independent defects separately;
 do not stop after the first defect or limit findings to one per function.
 
 Use the same strict output schema for every review pass. The top-level object
-must contain exactly "summary" and "issues". Each issue must contain exactly
-these fields: "path", "line", "category", "severity", "confidence",
-"explanation", "impact", and "remediation". All fields are required; use an
-empty string for "impact" or "remediation" when there is no additional detail.
-Do not add fields or substitute "body" or "suggested_remediation". Keep the
-category within the values allowed for this pass. Continue to report only
-added-line locations.
+must contain exactly "summary" and "issues". Each issue must contain:
+"path", "diff_side", "diff_line", "category", "severity", "confidence",
+"explanation", "impact", and "remediation" (plus "line" equal to "diff_line"
+when "diff_side" is "RIGHT"; omit "line" when "diff_side" is "LEFT"). All
+required text fields must be present; use an empty string for "impact" or
+"remediation" when there is no additional detail. Do not add fields or
+substitute "body" or "suggested_remediation". Keep the category within the
+values allowed for this pass.
 
 Every concrete defect stated in the summary must also appear as a corresponding
 structured issue in "issues"; do not report an actionable defect only in the
@@ -99,10 +101,17 @@ summary.
 
 Before reporting a regression, compare the removed (-) code with the added (+)
 code. Diff lines are prefixed with explicit markers: added lines show
-"[L<number>] +...", context lines show "[ctx L<number>] ...", and removed lines
-show "[removed] -...". Always use ONLY the exact integer <number> from an
-"[L<number>] +..." added line as the finding's "line" field. Never use a
-"[removed]" line or "[ctx L<number>]" line.
+"[added L<number>] +...", removed lines show "[removed L<number>] -...", and
+context lines show "[ctx L<number>] ...".
+- For a defect introduced by an added line, set "diff_side": "RIGHT",
+  "diff_line": <number>, and "line": <number> using an "[added L<number>]" line.
+- For a regression caused purely by deleted code with no added replacement line
+  (for example, removing a required guard, lock, or validation), set
+  "diff_side": "LEFT" and "diff_line": <number> using the exact
+  "[removed L<number>]" line number, and omit "line".
+- Never anchor a finding to a "[ctx L<number>]" unchanged context line, never
+  invent line numbers, and never report speculative issues merely because code
+  was deleted.
 Verify that an added line causes the claimed behavior; a nearby changed
 line is not sufficient evidence. Do not describe unchanged context as modified.
 When a regression is caused by deleted or replaced code, anchor it to the
@@ -123,9 +132,10 @@ conflicting record belonging to someone else.
 SYSTEM_PROMPT = """You are a senior software engineer doing a pull request code review.
 
 You will be given file diffs in unified diff format. Report issues only
-on added lines (lines prefixed with "+" in a diff hunk), using their
-new-file line numbers. Never report issues on unchanged/context lines,
-deleted lines, or files not included in the supplied diff. Review only
+on changed diff lines: added lines ("diff_side": "RIGHT", using "[added L<n>]")
+or, for deletion-only regressions, deleted lines ("diff_side": "LEFT", using
+"[removed L<n>]"). Never report issues on unchanged/context lines
+("[ctx L<n>]") or files not included in the supplied diff. Review only
 the changed code, but reason about how it BEHAVES AT RUNTIME, not just
 whether it reads correctly.
 
@@ -202,6 +212,8 @@ Respond in exactly this shape:
   "issues": [
     {
       "path": "relative/file/path.py",
+      "diff_side": "RIGHT",
+      "diff_line": 42,
       "line": 42,
       "category": "correctness" | "security" | "concurrency" | "performance" | "resource_management" | "error_handling" | "edge_case" | "missing_test",
       "severity": "critical" | "high" | "medium" | "low" | "info",
@@ -215,8 +227,8 @@ Respond in exactly this shape:
 
 The path MUST be one of the files in the supplied diff.
 
-The line MUST be an ADDED line in the supplied diff
-and use its new-file line number.
+For RIGHT findings, diff_line (and line) MUST be an ADDED line in the supplied diff.
+For LEFT findings, diff_line MUST be a DELETED line in the supplied diff (and omit line).
 
 The confidence MUST be a number between 0 and 1.
 
@@ -264,6 +276,8 @@ Respond in exactly this shape:
   "issues": [
     {
       "path": "relative/file/path.py",
+      "diff_side": "RIGHT",
+      "diff_line": 42,
       "line": 42,
       "category": "correctness" | "error_handling" | "edge_case",
       "severity": "critical" | "high" | "medium" | "low" | "info",
@@ -276,7 +290,7 @@ Respond in exactly this shape:
 }
 
 The path MUST be one of the files in the supplied diff.
-The line MUST be an ADDED line in the supplied diff and use its new-file line number.
+For RIGHT findings, diff_line (and line) MUST be an ADDED line; for LEFT findings, diff_line MUST be a DELETED line (omit line).
 If no issues exist, return an empty issues list.
 """ + FINDING_OUTPUT_CONTRACT
 
@@ -325,6 +339,8 @@ Respond in exactly this shape:
   "issues": [
     {
       "path": "relative/file/path.py",
+      "diff_side": "RIGHT",
+      "diff_line": 42,
       "line": 42,
       "category": "security" | "concurrency" | "resource_management" | "performance",
       "severity": "critical" | "high" | "medium" | "low" | "info",
@@ -337,7 +353,7 @@ Respond in exactly this shape:
 }
 
 The path MUST be one of the files in the supplied diff.
-The line MUST be an ADDED line in the supplied diff and use its new-file line number.
+For RIGHT findings, diff_line (and line) MUST be an ADDED line; for LEFT findings, diff_line MUST be a DELETED line (omit line).
 If no issues exist, return an empty issues list.
 """ + FINDING_OUTPUT_CONTRACT
 
@@ -369,6 +385,8 @@ Respond in exactly this shape:
   "issues": [
     {
       "path": "relative/file/path.py",
+      "diff_side": "RIGHT",
+      "diff_line": 42,
       "line": 42,
       "category": "correctness" | "error_handling",
       "severity": "critical" | "high" | "medium" | "low" | "info",
@@ -381,7 +399,7 @@ Respond in exactly this shape:
 }
 
 The path MUST be one of the files in the supplied diff.
-The line MUST be an ADDED line in the supplied diff and use its new-file line number.
+For RIGHT findings, diff_line (and line) MUST be an ADDED line; for LEFT findings, diff_line MUST be a DELETED line (omit line).
 If no issues exist, return an empty issues list.
 """ + FINDING_OUTPUT_CONTRACT
 
@@ -638,24 +656,29 @@ def _call_nvidia_with_retry(payload, headers, max_attempts=4):
 
 
 
-def _added_lines(patch: str) -> set[int]:
+def _diff_lines(patch: str) -> tuple[set[int], set[int]]:
+    """Return ``(deleted_lines, added_lines)`` from a unified diff patch."""
+    deleted = set()
     added = set()
-    current_line = None
+    old_line = None
+    new_line = None
+    old_remaining = 0
     new_remaining = 0
 
     for raw_line in patch.splitlines():
         if raw_line.startswith("@@"):
             match = HUNK_HEADER_RE.match(raw_line)
-
             if match:
-                current_line = int(match.group(3))
+                old_line = int(match.group(1))
+                old_remaining = int(match.group(2) or 1)
+                new_line = int(match.group(3))
                 new_remaining = int(match.group(4) or 1)
             else:
-                current_line = None
-
+                old_line = None
+                new_line = None
             continue
 
-        if current_line is None:
+        if old_line is None or new_line is None:
             continue
 
         if raw_line.startswith("\\"):
@@ -663,18 +686,34 @@ def _added_lines(patch: str) -> set[int]:
 
         if raw_line.startswith("+"):
             if new_remaining > 0:
-                added.add(current_line)
+                added.add(new_line)
                 new_remaining -= 1
-            current_line += 1
+            new_line += 1
         elif raw_line.startswith("-"):
-            continue
+            if old_remaining > 0:
+                deleted.add(old_line)
+                old_remaining -= 1
+            old_line += 1
         elif raw_line.startswith(" "):
-            current_line += 1
+            old_line += 1
+            new_line += 1
+            old_remaining = max(0, old_remaining - 1)
             new_remaining = max(0, new_remaining - 1)
         else:
-            current_line = None
+            old_line = None
+            new_line = None
 
+    return deleted, added
+
+
+def _added_lines(patch: str) -> set[int]:
+    _, added = _diff_lines(patch)
     return added
+
+
+def _deleted_lines(patch: str) -> set[int]:
+    deleted, _ = _diff_lines(patch)
+    return deleted
 
 
 def _rejected_finding_location(issue, files_by_path) -> str:
@@ -684,6 +723,13 @@ def _rejected_finding_location(issue, files_by_path) -> str:
     path = issue.get("path")
     if not isinstance(path, str) or path not in files_by_path:
         path = "<unknown>"
+
+    diff_side = issue.get("diff_side")
+    diff_line = issue.get("diff_line")
+    if isinstance(diff_side, str) and diff_side in ("LEFT", "RIGHT"):
+        if isinstance(diff_line, bool) or not isinstance(diff_line, int) or diff_line < 1:
+            diff_line = "<invalid>"
+        return f"{path}:{diff_side}:{diff_line}"
 
     line = issue.get("line")
     if isinstance(line, bool) or not isinstance(line, int) or line < 1:
@@ -734,10 +780,12 @@ def validate_review(review: dict, files: list) -> dict:
         )
     }
 
-    added_lines_by_path = {
-        path: _added_lines(file.get("patch", ""))
-        for path, file in files_by_path.items()
-    }
+    added_lines_by_path = {}
+    deleted_lines_by_path = {}
+    for path, file in files_by_path.items():
+        deleted_set, added_set = _diff_lines(file.get("patch", ""))
+        deleted_lines_by_path[path] = deleted_set
+        added_lines_by_path[path] = added_set
 
     valid_issues = []
     rejected_count = 0
@@ -750,6 +798,7 @@ def validate_review(review: dict, files: list) -> dict:
                     index + 1,
                     files_by_path,
                     added_lines_by_path,
+                    deleted_lines_by_path,
                 )
             )
         except ReviewValidationError as exc:
@@ -772,7 +821,13 @@ def validate_review(review: dict, files: list) -> dict:
     }
 
 
-def _validate_issue(issue, index, files_by_path, added_lines_by_path):
+def _validate_issue(
+    issue,
+    index,
+    files_by_path,
+    added_lines_by_path,
+    deleted_lines_by_path=None,
+):
     if not isinstance(issue, dict):
         raise ReviewValidationError(
             f"Issue {index} must be a JSON object."
@@ -798,7 +853,6 @@ def _validate_issue(issue, index, files_by_path, added_lines_by_path):
         )
 
     path = issue["path"]
-    line = issue["line"]
     category = issue["category"]
     severity = issue["severity"]
     confidence = issue["confidence"]
@@ -821,13 +875,67 @@ def _validate_issue(issue, index, files_by_path, added_lines_by_path):
     if path not in files_by_path:
         raise ReviewValidationError(f"Issue {index} references an unknown file.")
 
-    if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+    has_diff_side = "diff_side" in issue
+    has_diff_line = "diff_line" in issue
+    has_line = "line" in issue and issue["line"] is not None
+    raw_line = issue.get("line")
+
+    if has_line and (
+        isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1
+    ):
         raise ReviewValidationError(f"Issue {index} has an invalid line.")
 
-    if line not in added_lines_by_path[path]:
-        raise ReviewValidationError(
-            f"Issue {index} does not point to an added line."
-        )
+    explicit_location = False
+    diff_side = "RIGHT"
+    diff_line = None
+    line = raw_line if has_line else None
+
+    if has_diff_side or has_diff_line:
+        if not has_diff_side or not has_diff_line:
+            raise ReviewValidationError(
+                f"Issue {index} must include both 'diff_side' and 'diff_line'."
+            )
+        explicit_location = True
+        diff_side = issue["diff_side"]
+        diff_line = issue["diff_line"]
+        if diff_side not in ("LEFT", "RIGHT"):
+            raise ReviewValidationError(
+                f"Issue {index} has an invalid diff_side."
+            )
+        if (
+            isinstance(diff_line, bool)
+            or not isinstance(diff_line, int)
+            or diff_line < 1
+        ):
+            raise ReviewValidationError(
+                f"Issue {index} has an invalid diff_line."
+            )
+        if diff_side == "RIGHT":
+            if diff_line not in added_lines_by_path[path]:
+                raise ReviewValidationError(
+                    f"Issue {index} does not point to an added line."
+                )
+            if has_line and raw_line != diff_line:
+                raise ReviewValidationError(
+                    f"Issue {index} has inconsistent 'line' and 'diff_line'."
+                )
+            line = diff_line
+        else:
+            deleted_set = (deleted_lines_by_path or {}).get(path, set())
+            if diff_line not in deleted_set:
+                raise ReviewValidationError(
+                    f"Issue {index} does not point to a deleted line."
+                )
+    else:
+        if not has_line:
+            raise ReviewValidationError(
+                f"Issue {index} is missing required field(s): line."
+            )
+        if raw_line not in added_lines_by_path[path]:
+            raise ReviewValidationError(
+                f"Issue {index} does not point to an added line."
+            )
+        line = raw_line
 
     if not isinstance(category, str) or category not in VALID_CATEGORIES:
         raise ReviewValidationError(f"Issue {index} has an invalid category.")
@@ -876,9 +984,8 @@ def _validate_issue(issue, index, files_by_path, added_lines_by_path):
             body_parts.append(f"**Remediation:** {remediation}")
         body = "\n\n".join(body_parts)
 
-    return {
+    result = {
         "path": path,
-        "line": line,
         "category": category,
         "severity": severity,
         "confidence": confidence,
@@ -887,6 +994,12 @@ def _validate_issue(issue, index, files_by_path, added_lines_by_path):
         "impact": impact,
         "remediation": remediation,
     }
+    if line is not None:
+        result["line"] = line
+    if explicit_location:
+        result["diff_side"] = diff_side
+        result["diff_line"] = diff_line
+    return result
 
 
 def _split_diff_into_chunks(files, max_chars=20000, max_files_per_chunk=2):
@@ -1211,6 +1324,28 @@ def _enclosing_function_name(
     return best_name
 
 
+def _issue_side(issue: dict) -> str:
+    side = issue.get("diff_side")
+    return side if side in ("LEFT", "RIGHT") else "RIGHT"
+
+
+def _issue_diff_line(issue: dict):
+    if "diff_line" in issue and isinstance(issue["diff_line"], int) and not isinstance(issue["diff_line"], bool):
+        return issue["diff_line"]
+    line = issue.get("line")
+    if isinstance(line, int) and not isinstance(line, bool):
+        return line
+    return None
+
+
+def _issue_location(issue: dict) -> tuple[str, str, int | None]:
+    return (
+        str(issue.get("path", "")),
+        _issue_side(issue),
+        _issue_diff_line(issue),
+    )
+
+
 def _are_duplicate_issues(
     issue1: dict,
     issue2: dict,
@@ -1222,8 +1357,13 @@ def _are_duplicate_issues(
     if issue1.get("path") != issue2.get("path"):
         return False
 
-    line1 = issue1.get("line")
-    line2 = issue2.get("line")
+    side1 = _issue_side(issue1)
+    side2 = _issue_side(issue2)
+    if side1 != side2:
+        return False
+
+    line1 = _issue_diff_line(issue1)
+    line2 = _issue_diff_line(issue2)
     if not isinstance(line1, int) or not isinstance(line2, int):
         return False
 
@@ -1235,9 +1375,12 @@ def _are_duplicate_issues(
     line_diff = abs(line1 - line2)
 
     path = issue1.get("path", "")
-    fn1 = _enclosing_function_name(path, line1, structure)
-    fn2 = _enclosing_function_name(path, line2, structure)
-    same_ast_function = fn1 is not None and fn1 == fn2
+    if side1 == "RIGHT":
+        fn1 = _enclosing_function_name(path, line1, structure)
+        fn2 = _enclosing_function_name(path, line2, structure)
+        same_ast_function = fn1 is not None and fn1 == fn2
+    else:
+        same_ast_function = False
 
     max_line_diff = 8 if same_ast_function else 2
     if line_diff > max_line_diff:
@@ -1317,9 +1460,17 @@ def _merge_duplicate_issues(issue1: dict, issue2: dict) -> dict:
         else:
             chosen_category = category1
 
-    line1 = issue1.get("line", 1)
-    line2 = issue2.get("line", 1)
-    chosen_line = min(line1, line2)
+    side = _issue_side(issue1)
+    diff_line1 = _issue_diff_line(issue1)
+    diff_line2 = _issue_diff_line(issue2)
+    valid_diff_lines = [dl for dl in (diff_line1, diff_line2) if isinstance(dl, int)]
+    chosen_diff_line = min(valid_diff_lines) if valid_diff_lines else 1
+
+    valid_lines = [
+        ln for ln in (issue1.get("line"), issue2.get("line"))
+        if isinstance(ln, int) and not isinstance(ln, bool)
+    ]
+    chosen_line = min(valid_lines) if valid_lines else None
 
     exp1 = issue1.get("explanation", "").strip()
     exp2 = issue2.get("explanation", "").strip()
@@ -1343,9 +1494,8 @@ def _merge_duplicate_issues(issue1: dict, issue2: dict) -> dict:
         body_parts.append(f"**Remediation:** {chosen_remediation}")
     chosen_body = "\n\n".join(body_parts)
 
-    return {
+    merged = {
         "path": issue1.get("path"),
-        "line": chosen_line,
         "category": chosen_category,
         "severity": chosen_severity,
         "confidence": chosen_confidence,
@@ -1354,6 +1504,12 @@ def _merge_duplicate_issues(issue1: dict, issue2: dict) -> dict:
         "impact": chosen_impact,
         "remediation": chosen_remediation,
     }
+    if chosen_line is not None:
+        merged["line"] = chosen_line
+    if "diff_side" in issue1 or "diff_side" in issue2 or "diff_line" in issue1 or "diff_line" in issue2:
+        merged["diff_side"] = side
+        merged["diff_line"] = chosen_diff_line
+    return merged
 
 
 def _semantic_deduplicate_issues(
@@ -1370,9 +1526,10 @@ def _semantic_deduplicate_issues(
         issue = dict(issue)
         issue["category"] = _normalize_issue_category(issue)
         if _is_speculative_open_error_handling(issue):
+            loc_line = _issue_diff_line(issue)
             print(
                 "Discarded speculative optional error-handling finding at "
-                f"{issue.get('path')}:{issue.get('line')}."
+                f"{issue.get('path')}:{loc_line}."
             )
             continue
         merged = False
@@ -1616,7 +1773,8 @@ def _filter_and_sort_issues(
         key=lambda item: (
             file_order.get(item.get("path", ""), len(file_order)),
             str(item.get("path", "")),
-            int(item.get("line", 0)) if isinstance(item.get("line"), int) else 0,
+            0 if _issue_side(item) == "LEFT" else 1,
+            _issue_diff_line(item) or 0,
             str(item.get("category", "")),
             -SEVERITY_ORDER.get(str(item.get("severity", "info")), 0),
             str(item.get("explanation", "")),
@@ -1625,25 +1783,27 @@ def _filter_and_sort_issues(
 
 
 def _annotate_patch_with_line_numbers(patch: str) -> str:
-    """Prefix unified diff lines with explicit new-file line numbers.
+    """Prefix unified diff lines with explicit old/new file line numbers.
 
-    Added lines ('+') are prefixed with ``[L<n>] ``, context lines (' ') with
-    ``[ctx L<n>] ``, and removed lines ('-') with ``[removed] `` without
-    advancing the new-file line counter.
+    Added lines ('+') are prefixed with ``[added L<new>] ``, removed lines ('-')
+    with ``[removed L<old>] ``, and context lines (' ') with ``[ctx L<new>] ``.
     """
     if not isinstance(patch, str) or not patch:
         return patch or ""
 
     annotated = []
+    old_line = None
     new_line = None
     for line in patch.splitlines():
         header_match = HUNK_HEADER_RE.match(line)
         if header_match:
+            old_line = int(header_match.group(1))
             new_line = int(header_match.group(3))
             annotated.append(line)
             continue
         if (
-            new_line is None
+            old_line is None
+            or new_line is None
             or line.startswith("+++ ")
             or line.startswith("--- ")
             or line.startswith("\\")
@@ -1651,12 +1811,14 @@ def _annotate_patch_with_line_numbers(patch: str) -> str:
             annotated.append(line)
             continue
         if line.startswith("+"):
-            annotated.append(f"[L{new_line}] {line}")
+            annotated.append(f"[added L{new_line}] {line}")
             new_line += 1
         elif line.startswith("-"):
-            annotated.append(f"[removed] {line}")
+            annotated.append(f"[removed L{old_line}] {line}")
+            old_line += 1
         elif line.startswith(" "):
             annotated.append(f"[ctx L{new_line}] {line}")
+            old_line += 1
             new_line += 1
         else:
             annotated.append(line)

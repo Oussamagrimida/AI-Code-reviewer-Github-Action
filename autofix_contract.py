@@ -87,6 +87,9 @@ def _classify_finding_eligibility(
     """Return None if ``issue`` is eligible for Auto-Fix, or its exclusion reason."""
     if not isinstance(issue, dict):
         return "invalid_shape"
+    diff_side = issue.get("diff_side")
+    if diff_side is not None and diff_side != "RIGHT":
+        return "ineligible_side"
     category = issue.get("category")
     severity = issue.get("severity")
     confidence = issue.get("confidence")
@@ -134,6 +137,7 @@ def summarize_autofix_exclusions(issues: list, root_dir: str = None) -> dict:
         "below_confidence": 0,
         "ineligible_category": 0,
         "ineligible_severity": 0,
+        "ineligible_side": 0,
         "unauthorized_path": 0,
         "invalid_shape": 0,
     }

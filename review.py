@@ -304,6 +304,15 @@ def _post_github_review(url: str, headers: dict, payload: dict):
     raise GitHubAPIError("GitHub review publication failed unexpectedly.")
 
 
+def _issue_diff_location(issue: dict) -> tuple[str, int]:
+    diff_side = issue.get("diff_side")
+    side = diff_side if diff_side in ("LEFT", "RIGHT") else "RIGHT"
+    diff_line = issue.get("diff_line")
+    if isinstance(diff_line, int) and not isinstance(diff_line, bool):
+        return side, diff_line
+    return side, issue["line"]
+
+
 def post_review(
     repo: str,
     pr_number: str,
@@ -314,11 +323,12 @@ def post_review(
     valid_comments = []
 
     for issue in review.get("issues", []):
+        side, diff_line = _issue_diff_location(issue)
         valid_comments.append(
             {
                 "path": issue["path"],
-                "line": issue["line"],
-                "side": "RIGHT",
+                "line": diff_line,
+                "side": side,
                 "body": (
                     f"**[{issue.get('severity', 'info').upper()} · "
                     f"{issue.get('category', 'unknown')} · "
@@ -360,16 +370,17 @@ def post_review(
             "falling back to summary-only."
         )
 
-        fallback_notes = [
-            (
-                f"- **{issue['path']}:{issue['line']}** "
+        fallback_notes = []
+        for issue in review.get("issues", []):
+            side, diff_line = _issue_diff_location(issue)
+            side_suffix = " (LEFT)" if side == "LEFT" else ""
+            fallback_notes.append(
+                f"- **{issue['path']}:{diff_line}{side_suffix}** "
                 f"[{issue.get('severity', 'info').upper()} · "
                 f"{issue.get('category', 'unknown')} · "
                 f"{issue.get('confidence', 0):.0%}] "
                 f"{issue['body']}"
             )
-            for issue in review.get("issues", [])
-        ]
 
         body += (
             "\n\n**Flagged issues:**\n"

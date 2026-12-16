@@ -1704,6 +1704,7 @@ def test_summarize_autofix_exclusions_counts_all_reasons():
         "below_confidence": 0,
         "ineligible_category": 1,
         "ineligible_severity": 1,
+        "ineligible_side": 0,
         "unauthorized_path": 0,
         "invalid_shape": 1,
     }
@@ -1792,9 +1793,153 @@ def test_autofix_eligibility_summary_matches_build_autofix_findings():
         "below_confidence": 1,
         "ineligible_category": 1,
         "ineligible_severity": 1,
+        "ineligible_side": 0,
         "unauthorized_path": 1,
         "invalid_shape": 2,
     }
     assert summary["eligible"] == len(built)
     assert built[0]["path"] == "src/ok_boundary.py"
     assert built[0]["confidence"] == 0.80
+
+
+
+def test_post_review_publishes_left_and_right_inline_comments(monkeypatch):
+    posted_payloads = []
+
+    class FakeResp:
+        status_code = 200
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        posted_payloads.append(json)
+        return FakeResp()
+
+    monkeypatch.setattr(review.requests, "post", fake_post)
+    review_data = {
+        "summary": "Found 2 issues.",
+        "issues": [
+            {
+                "path": "benchmark/metrics.py",
+                "diff_side": "LEFT",
+                "diff_line": 3,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.95,
+                "body": "Guard deleted.",
+            },
+            {
+                "path": "benchmark/orders.py",
+                "diff_side": "RIGHT",
+                "diff_line": 12,
+                "line": 12,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.92,
+                "body": "Tax error.",
+            },
+        ],
+    }
+
+    review.post_review("owner/repo", "1", "tok", "a" * 40, review_data)
+
+    assert len(posted_payloads) == 1
+    comments = posted_payloads[0]["comments"]
+    assert comments[0]["path"] == "benchmark/metrics.py"
+    assert comments[0]["side"] == "LEFT"
+    assert comments[0]["line"] == 3
+    assert comments[1]["path"] == "benchmark/orders.py"
+    assert comments[1]["side"] == "RIGHT"
+    assert comments[1]["line"] == 12
+
+
+def test_post_review_fallback_displays_left_and_right_locations(monkeypatch):
+    posted_payloads = []
+
+    class FakeErrorResp:
+        status_code = 422
+
+        def json(self):
+            return {
+                "errors": [
+                    {"resource": "PullRequestReviewComment", "field": "line"}
+                ]
+            }
+
+    class FakeOkResp:
+        status_code = 200
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        posted_payloads.append(json)
+        return FakeErrorResp() if len(posted_payloads) == 1 else FakeOkResp()
+
+    monkeypatch.setattr(review.requests, "post", fake_post)
+    review_data = {
+        "summary": "Summary.",
+        "issues": [
+            {
+                "path": "benchmark/metrics.py",
+                "diff_side": "LEFT",
+                "diff_line": 3,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.95,
+                "body": "Guard deleted.",
+            },
+            {
+                "path": "benchmark/orders.py",
+                "diff_side": "RIGHT",
+                "diff_line": 12,
+                "line": 12,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.92,
+                "body": "Tax error.",
+            },
+        ],
+    }
+
+    review.post_review("owner/repo", "1", "tok", "a" * 40, review_data)
+
+    assert len(posted_payloads) == 2
+    fallback_body = posted_payloads[1]["body"]
+    assert "**benchmark/metrics.py:3 (LEFT)**" in fallback_body
+    assert "**benchmark/orders.py:12**" in fallback_body
+
+
+def test_left_finding_without_line_is_excluded_from_autofix():
+    from autofix_contract import build_autofix_findings, summarize_autofix_exclusions
+
+    left_issue = {
+        "path": "benchmark/metrics.py",
+        "diff_side": "LEFT",
+        "diff_line": 3,
+        "category": "correctness",
+        "severity": "high",
+        "confidence": 0.95,
+        "body": "Guard deleted.",
+        "explanation": "Guard deleted.",
+        "impact": "ZeroDivisionError.",
+        "remediation": "Restore guard.",
+    }
+    right_issue = {
+        "path": "benchmark/orders.py",
+        "diff_side": "RIGHT",
+        "diff_line": 12,
+        "line": 12,
+        "category": "correctness",
+        "severity": "high",
+        "confidence": 0.95,
+        "body": "Tax bug.",
+        "explanation": "Tax bug.",
+        "impact": "Overcharge.",
+        "remediation": "Fix tax.",
+    }
+
+    summary = summarize_autofix_exclusions([left_issue, right_issue])
+    built = build_autofix_findings([left_issue, right_issue])
+
+    assert summary["eligible"] == 1
+    assert summary["excluded"] == 1
+    assert summary["ineligible_side"] == 1
+    assert len(built) == 1
+    assert built[0]["path"] == "benchmark/orders.py"
+    assert built[0]["line"] == 12

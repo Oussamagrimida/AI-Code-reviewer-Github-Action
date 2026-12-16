@@ -2951,8 +2951,8 @@ class TestDiffLineNumberAnnotation:
         lines = annotated.splitlines()
         assert lines[0] == "@@ -10,4 +10,4 @@ def compute(x):"
         assert lines[1] == "[ctx L10]  total = x"
-        assert lines[2] == "[removed] -return total - 1"
-        assert lines[3] == "[L11] +return total + 1"
+        assert lines[2] == "[removed L11] -return total - 1"
+        assert lines[3] == "[added L11] +return total + 1"
         assert lines[4] == "[ctx L12]  # end"
 
     def test_annotates_multiple_hunks_and_resets_counter(self):
@@ -2968,9 +2968,9 @@ class TestDiffLineNumberAnnotation:
         )
         annotated = llm_review._annotate_patch_with_line_numbers(patch)
         assert "[ctx L1]  def a():" in annotated
-        assert "[L2] +    return 1" in annotated
-        assert "[removed] -    return x - y" in annotated
-        assert "[L21] +    return x + y" in annotated
+        assert "[added L2] +    return 1" in annotated
+        assert "[removed L20] -    return x - y" in annotated
+        assert "[added L21] +    return x + y" in annotated
         assert "[ctx L22]  pass" in annotated
 
     def test_removed_line_not_numbered_and_strict_validation_kept(self):
@@ -2981,8 +2981,8 @@ class TestDiffLineNumberAnnotation:
             "     return sum(xs) / len(xs)\n"
         )
         annotated = llm_review._annotate_patch_with_line_numbers(patch)
-        assert "[removed] -    if not xs: raise ValueError()" in annotated
-        assert "[L6]" not in annotated
+        assert "[removed L6] -    if not xs: raise ValueError()" in annotated
+        assert "[added L6]" not in annotated
         files = [{"path": "metrics.py", "patch": patch}]
         review = {
             "summary": "Missing empty guard.",
@@ -3021,5 +3021,182 @@ class TestDiffLineNumberAnnotation:
         ]
         llm_review.review_diff(files, multi_pass=True)
         assert captured_prompts
-        assert "[L2] +    return x" in captured_prompts[0]
+        assert "[added L2] +    return x" in captured_prompts[0]
         assert "[ctx L1]  def f(x):" in captured_prompts[0]
+
+
+# ---------------------------------------------------------------------------
+# Deletion-Only (LEFT) and Dual-Side (LEFT/RIGHT) Review Tests
+# ---------------------------------------------------------------------------
+
+class TestDeletionOnlyAndDualSideReview:
+    METRICS_PATCH = (
+        "@@ -2,5 +2,3 @@ def average(values):\n"
+        "     samples = list(values)\n"
+        "-    if not samples:\n"
+        "-        return None\n"
+        "     return sum(samples, Decimal('0')) / Decimal(len(samples))\n"
+    )
+
+    MIXED_PATCH = (
+        "@@ -1,3 +1,3 @@\n"
+        " def a():\n"
+        "-    old_a()\n"
+        "+    new_a()\n"
+        " \n"
+        "@@ -10,3 +10,3 @@\n"
+        " def b():\n"
+        "-    old_b()\n"
+        "+    new_b()\n"
+        "     return 1\n"
+    )
+
+    def test_deleted_and_added_line_numbers_across_multiple_hunks(self):
+        deleted, added = llm_review._diff_lines(self.MIXED_PATCH)
+        assert deleted == {2, 11}
+        assert added == {2, 11}
+        assert llm_review._deleted_lines(self.METRICS_PATCH) == {3, 4}
+        assert llm_review._added_lines(self.METRICS_PATCH) == set()
+
+    def test_accepts_valid_left_and_right_findings(self):
+        files = [{"path": "benchmark/metrics.py", "patch": self.METRICS_PATCH}]
+        review = {
+            "summary": "Empty guard removed.",
+            "issues": [
+                {
+                    "path": "benchmark/metrics.py",
+                    "diff_side": "LEFT",
+                    "diff_line": 3,
+                    "category": "correctness",
+                    "severity": "high",
+                    "confidence": 0.95,
+                    "body": "Removing the empty-input guard causes division by zero.",
+                }
+            ],
+        }
+        validated = validate_review(review, files)
+        assert len(validated["issues"]) == 1
+        issue = validated["issues"][0]
+        assert issue["diff_side"] == "LEFT"
+        assert issue["diff_line"] == 3
+        assert "line" not in issue
+
+        right_files = [{"path": "m.py", "patch": self.MIXED_PATCH}]
+        right_review = {
+            "summary": "Bug on added line.",
+            "issues": [
+                {
+                    "path": "m.py",
+                    "diff_side": "RIGHT",
+                    "diff_line": 11,
+                    "line": 11,
+                    "category": "correctness",
+                    "severity": "high",
+                    "confidence": 0.9,
+                    "explanation": "new_b() is buggy.",
+                    "impact": "Wrong output.",
+                    "remediation": "Fix new_b().",
+                }
+            ],
+        }
+        validated_right = validate_review(right_review, right_files)
+        assert len(validated_right["issues"]) == 1
+        assert validated_right["issues"][0]["diff_side"] == "RIGHT"
+        assert validated_right["issues"][0]["diff_line"] == 11
+        assert validated_right["issues"][0]["line"] == 11
+
+    def test_rejects_context_wrong_side_invalid_side_and_missing_location(self):
+        files = [{"path": "m.py", "patch": self.MIXED_PATCH}]
+        bad_cases = [
+            # LEFT pointing to unchanged context line 1
+            {"diff_side": "LEFT", "diff_line": 1},
+            # RIGHT pointing to deleted-only line in METRICS_PATCH handled below
+            # Invalid side
+            {"diff_side": "BOTH", "diff_line": 2},
+            # Missing diff_line
+            {"diff_side": "LEFT"},
+            # Missing diff_side
+            {"diff_line": 2},
+            # Missing all location fields
+            {},
+            # Inconsistent RIGHT line vs diff_line
+            {"diff_side": "RIGHT", "diff_line": 2, "line": 11},
+        ]
+        for loc in bad_cases:
+            issue = {
+                "path": "m.py",
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.9,
+                "body": "Issue.",
+                **loc,
+            }
+            validated = validate_review({"summary": "Check.", "issues": [issue]}, files)
+            assert validated["issues"] == [], f"Expected rejection for {loc}"
+
+        # RIGHT pointing to a deleted-only line must be rejected
+        del_files = [{"path": "benchmark/metrics.py", "patch": self.METRICS_PATCH}]
+        right_on_deleted = {
+            "summary": "Check.",
+            "issues": [
+                {
+                    "path": "benchmark/metrics.py",
+                    "diff_side": "RIGHT",
+                    "diff_line": 3,
+                    "category": "correctness",
+                    "severity": "high",
+                    "confidence": 0.9,
+                    "body": "Wrong side.",
+                }
+            ],
+        }
+        assert validate_review(right_on_deleted, del_files)["issues"] == []
+
+    def test_dedup_and_sorting_preserve_opposite_sides_and_handle_left_without_line(self):
+        left_issue = {
+            "path": "m.py",
+            "diff_side": "LEFT",
+            "diff_line": 2,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.95,
+            "explanation": "Removed guard causes ZeroDivisionError.",
+            "impact": "Crash.",
+            "remediation": "Restore guard.",
+        }
+        left_dup = {
+            "path": "m.py",
+            "diff_side": "LEFT",
+            "diff_line": 2,
+            "category": "correctness",
+            "severity": "critical",
+            "confidence": 0.90,
+            "explanation": "Removed guard causes ZeroDivisionError on empty input.",
+            "impact": "Crash.",
+            "remediation": "Restore empty check.",
+        }
+        right_same_num = {
+            "path": "m.py",
+            "diff_side": "RIGHT",
+            "diff_line": 2,
+            "line": 2,
+            "category": "correctness",
+            "severity": "high",
+            "confidence": 0.95,
+            "explanation": "Removed guard causes ZeroDivisionError.",
+            "impact": "Crash.",
+            "remediation": "Fix added line.",
+        }
+        deduped = llm_review._semantic_deduplicate_issues(
+            [right_same_num, left_issue, left_dup]
+        )
+        assert len(deduped) == 2
+        sorted_issues = llm_review._filter_and_sort_issues(
+            deduped, files=[{"path": "m.py", "patch": self.MIXED_PATCH}]
+        )
+        assert [(i["diff_side"], i["diff_line"]) for i in sorted_issues] == [
+            ("LEFT", 2),
+            ("RIGHT", 2),
+        ]
+        assert "line" not in sorted_issues[0]
+        assert sorted_issues[0]["severity"] == "critical"
