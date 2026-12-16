@@ -466,3 +466,167 @@ def test_run_basic_validation_mixed_files(tmp_path):
     result = fixer._run_basic_validation([str(good), str(bad_json)])
     assert result["passed"] is False
     assert "bad.json" in result["output"]
+
+
+
+# ---------------------------------------------------------------------------
+# Regression: deletion-only benchmark/metrics.py average() & model config
+# ---------------------------------------------------------------------------
+
+METRICS_DELETION_ONLY_PATCH = (
+    "@@ -3,6 +3,4 @@ def average(values: Iterable[Decimal]) -> Decimal | None:\n"
+    "     samples = list(values)\n"
+    "-    if not samples:\n"
+    "-        return None\n"
+    "     return sum(samples, Decimal(\"0\")) / Decimal(len(samples))\n"
+)
+
+
+def test_benchmark_deletion_only_metrics_average_end_to_end(monkeypatch, tmp_path):
+    """
+    Reproduce the benchmark/metrics.py average() empty-guard deletion defect
+    across Pass 1, prompt annotation, multi-pass validation, GitHub review
+    publication, and Auto-Fix eligibility filtering.
+    """
+    import review
+    import autofix_contract
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-nvidia-key")
+    monkeypatch.setenv("ENABLE_MULTI_PASS", "true")
+    monkeypatch.delenv("NVIDIA_MODEL", raising=False)
+
+    # Prompts must not forbid deletion-only regressions
+    assert "If there is no corresponding added line, do not report the finding" not in llm_review.FINDING_OUTPUT_CONTRACT
+    assert "diff_side" in llm_review.FINDING_OUTPUT_CONTRACT
+    assert "[removed L<n>]" in llm_review.CORRECTNESS_PROMPT
+
+    files = [{"path": "benchmark/metrics.py", "patch": METRICS_DELETION_ONLY_PATCH}]
+
+    # Pass 1 structural analysis sees deleted lines & enclosing function name
+    structure = llm_review._analyze_diff_structure(files)
+    file_info = structure["files_info"]["benchmark/metrics.py"]
+    assert file_info["deleted_lines"] == [4, 5]
+    assert file_info["added_lines"] == []
+    assert "average" in file_info["modified_functions"]
+
+    # Annotation marks exact original deleted line numbers and new context lines
+    annotated = llm_review._annotate_patch_with_line_numbers(METRICS_DELETION_ONLY_PATCH)
+    assert "[ctx L3]      samples = list(values)" in annotated
+    assert "[removed L4] -    if not samples:" in annotated
+    assert "[removed L5] -        return None" in annotated
+    assert "[ctx L4]      return sum(samples" in annotated
+
+    left_finding = {
+        "path": "benchmark/metrics.py",
+        "diff_side": "LEFT",
+        "diff_line": 4,
+        "category": "correctness",
+        "severity": "high",
+        "confidence": 0.95,
+        "explanation": "Removing `if not samples: return None` causes division by zero when values is empty.",
+        "impact": "ZeroDivisionError / InvalidOperation when averaging an empty iterable.",
+        "remediation": "Restore the empty-samples check returning None.",
+    }
+    captured_prompts = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured_prompts.append(json["messages"][1]["content"])
+        sys_prompt = json["messages"][0]["content"]
+        if sys_prompt == llm_review.CORRECTNESS_PROMPT:
+            data = {"summary": "Empty-input guard deleted in average().", "issues": [left_finding]}
+        else:
+            data = {"summary": "No security issues.", "issues": []}
+        resp = type("R", (), {})()
+        resp.status_code = 200
+        resp.headers = CaseInsensitiveDict({"content-type": "application/json"})
+        resp.json = lambda d=data: {
+            "choices": [{"message": {"content": _json.dumps(d)}, "finish_reason": "stop"}]
+        }
+        return resp
+
+    import json as _json
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    result = review_diff(files, multi_pass=True)
+    assert any("[removed L4]" in p for p in captured_prompts)
+    assert len(result["issues"]) == 1
+    issue = result["issues"][0]
+    assert issue["diff_side"] == "LEFT"
+    assert issue["diff_line"] == 4
+    assert "line" not in issue
+
+    # Invalid diff position (context line 4 labeled RIGHT) is rejected
+    bad_right = dict(left_finding, diff_side="RIGHT", diff_line=4)
+    assert validate_review({"summary": "Bad.", "issues": [bad_right]}, files)["issues"] == []
+
+    # GitHub review publication uses side="LEFT" and line=4
+    gh_payloads = []
+    monkeypatch.setattr(
+        review.requests,
+        "post",
+        lambda url, headers=None, json=None, timeout=None: (
+            gh_payloads.append(json),
+            type("R", (), {"status_code": 200})(),
+        )[1],
+    )
+    review.post_review("owner/repo", "1", "tok", "a" * 40, result)
+    assert len(gh_payloads) == 1
+    assert gh_payloads[0]["comments"][0]["side"] == "LEFT"
+    assert gh_payloads[0]["comments"][0]["line"] == 4
+
+    # Auto-Fix contract excludes deletion-only LEFT findings safely
+    output_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
+    review.write_github_outputs(result)
+    assert autofix_contract.build_autofix_findings(result["issues"]) == []
+    assert "has_bugs=false" in output_file.read_text(encoding="utf-8")
+
+
+def test_benchmark_model_is_configurable_across_review_and_fixer(monkeypatch, tmp_path):
+    """NVIDIA_MODEL env var configures both Reviewer and Auto-Fixer consistently."""
+    import sys
+    from types import ModuleType
+    import fixer
+
+    monkeypatch.setenv("NVIDIA_MODEL", "qwen/qwen4-35b-a3b")
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-nvidia-key")
+    assert llm_review.get_model() == "qwen/qwen4-35b-a3b"
+
+    captured_review_models = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured_review_models.append(json["model"])
+        resp = type("R", (), {})()
+        resp.status_code = 200
+        resp.headers = CaseInsensitiveDict({"content-type": "application/json"})
+        resp.json = lambda: {
+            "choices": [{"message": {"content": '{"summary":"Ok.","issues":[]}'}, "finish_reason": "stop"}]
+        }
+        return resp
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    review_diff([{"path": "a.py", "patch": "@@ -1 +1 @@\n-a\n+b\n"}], multi_pass=False)
+    assert captured_review_models == ["qwen/qwen4-35b-a3b"]
+
+    observed_fixer_models = {}
+
+    class FakeChatOpenAI:
+        def __init__(self, **kwargs):
+            observed_fixer_models["model"] = kwargs["model"]
+
+    class FakeFilesystemBackend:
+        def __init__(self, **kwargs):
+            pass
+
+    langchain_openai = ModuleType("langchain_openai")
+    langchain_openai.ChatOpenAI = FakeChatOpenAI
+    deepagents = ModuleType("deepagents")
+    deepagents.create_deep_agent = lambda **kwargs: object()
+    deepagents_backends = ModuleType("deepagents.backends")
+    deepagents_backends.FilesystemBackend = FakeFilesystemBackend
+    monkeypatch.setitem(sys.modules, "langchain_openai", langchain_openai)
+    monkeypatch.setitem(sys.modules, "deepagents", deepagents)
+    monkeypatch.setitem(sys.modules, "deepagents.backends", deepagents_backends)
+
+    fixer.build_agent(["a.py"], str(tmp_path))
+    assert observed_fixer_models["model"] == "qwen/qwen4-35b-a3b"

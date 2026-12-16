@@ -12,6 +12,11 @@ from autofix_contract import is_authorized_path
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+
+def get_model() -> str:
+    """Return the configured NVIDIA model ID (env override or default)."""
+    return os.environ.get("NVIDIA_MODEL", "").strip() or MODEL
 RETRYABLE_NVIDIA_STATUSES = {429, 500, 502, 503, 504}
 
 VALID_CATEGORIES = {
@@ -112,16 +117,21 @@ context lines show "[ctx L<number>] ...".
 - Never anchor a finding to a "[ctx L<number>]" unchanged context line, never
   invent line numbers, and never report speculative issues merely because code
   was deleted.
-Verify that an added line causes the claimed behavior; a nearby changed
-line is not sufficient evidence. Do not describe unchanged context as modified.
-When a regression is caused by deleted or replaced code, anchor it to the
-corresponding added replacement line using its new-file line number, not to the
-deleted line or unchanged context. If there is no corresponding added line, do
-not report the finding.
+Verify that an added or removed diff line causes the claimed behavior; a
+nearby changed line is not sufficient evidence. Do not describe unchanged
+context as modified.
+When a regression is caused by deleted or replaced code that has a replacement
+line, anchor it to the corresponding added replacement line using its new-file
+line number ("diff_side": "RIGHT", "diff_line": <number>, "line": <number>),
+not to the deleted line or unchanged context.
 For example, if a removed owner filter from a count query is replaced by an
 added unfiltered count query, anchor the finding to the added replacement
 query line (line 29 in this example), not later query-use lines (lines 30 or
 33), unchanged context, or the deleted filter.
+If there is no corresponding added replacement line (a deletion-only regression
+such as removing an empty-input check or lock), anchor it to the deleted line
+with "diff_side": "LEFT" and "diff_line": <number> from "[removed L<number>]",
+and omit "line".
 For uniqueness checks, trace the full predicate and distinguish excluding the
 current user's own record from allowing another user's duplicate value. Report
 a duplicate-value vulnerability only if the modified code fails to reject a
@@ -240,7 +250,12 @@ CORRECTNESS_PROMPT = """You are a senior software engineer conducting a deep COR
 
 You will be given unified diffs of pull request changes.
 Your mission is to find ALL defects in calculations, logic, algorithms, control flow, error states, and boundary conditions.
-Examine EVERY added line (lines starting with "+"). Do not stop after finding the first issue. If there are multiple independent defects, report all of them.
+Examine EVERY changed hunk — both added lines ("[added L<n>] +...") and deleted
+lines ("[removed L<n>] -..."). Pay special attention to deleted guards,
+empty-input checks, boundary checks, or exception handling where removal breaks
+safety with no replacement line (report those with "diff_side": "LEFT"). Do not
+stop after finding the first issue. If there are multiple independent defects,
+report all of them.
 Report only concrete failures for inputs the code accepts. Do not suggest
 optional error handling for hypothetical callers or undocumented contracts.
 Concrete failures such as division by zero for an accepted zero divisor remain
@@ -299,15 +314,16 @@ SECURITY_RELIABILITY_PROMPT = """You are a senior security engineer and DevSecOp
 
 You will be given unified diffs of pull request changes.
 Your mission is to detect ALL security vulnerabilities, injection flaws, data exposure, resource leaks, and concurrency problems.
-Examine EVERY added line (lines starting with "+"). Report all distinct vulnerabilities.
+Examine EVERY changed hunk — both added lines ("[added L<n>] +...") and deleted
+lines ("[removed L<n>] -..."). Report all distinct vulnerabilities.
 Do not report ordinary logic errors as security findings, or recommend
 defensive error handling without a demonstrated vulnerability or reliability
 failure in the changed code.
 Do not report catching open() failures unless the changed code establishes a
 required recovery behavior.
 For security findings, verify that an added line introduces or weakens the
-vulnerable behavior; do not attribute an unchanged permission check to the
-change.
+vulnerable behavior (or that a deleted line removes a required lock, check, or
+security guard); do not attribute an unchanged permission check to the change.
 
 Actively check for:
 1. Injections: SQL injection, command injection, path traversal (e.g. unvalidated file paths, `../`), template injection, regex DoS (ReDoS), XSS.
@@ -450,12 +466,14 @@ def _analyze_diff_structure(files: list) -> dict:
         lang = extension_map.get(ext, "unknown")
         structure["languages"].add(lang)
 
-        added_lines = _added_lines(patch) if patch else set()
+        deleted_lines, added_lines = _diff_lines(patch) if patch else (set(), set())
         file_info = {
             "path": path,
             "language": lang,
             "added_line_count": len(added_lines),
             "added_lines": sorted(added_lines),
+            "deleted_line_count": len(deleted_lines),
+            "deleted_lines": sorted(deleted_lines),
             "modified_functions": [],
             "function_ranges": [],
             "classes": [],
@@ -510,11 +528,17 @@ def _analyze_diff_structure(files: list) -> dict:
 
             if not file_info["modified_functions"] and patch:
                 for line in patch.splitlines():
-                    fn_match = re.search(r"^\+?\s*def\s+([A-Za-z0-9_]+)\s*\(", line)
-                    if fn_match:
+                    fn_match = re.search(
+                        r"(?:^@@[^@]*@@\s*|^[-+]?\s*)def\s+([A-Za-z0-9_]+)\s*\(",
+                        line,
+                    )
+                    if fn_match and fn_match.group(1) not in file_info["modified_functions"]:
                         file_info["modified_functions"].append(fn_match.group(1))
                         defined_funcs.add(fn_match.group(1))
-                    cls_match = re.search(r"^\+?\s*class\s+([A-Za-z0-9_]+)", line)
+                    cls_match = re.search(
+                        r"(?:^@@[^@]*@@\s*|^[-+]?\s*)class\s+([A-Za-z0-9_]+)",
+                        line,
+                    )
                     if cls_match:
                         file_info["classes"].append(cls_match.group(1))
                         defined_classes.add(cls_match.group(1))
@@ -1581,7 +1605,7 @@ def _call_model_for_prompt(
         )
 
     payload = {
-        "model": MODEL,
+        "model": get_model(),
         "temperature": 0.0,
         "max_tokens": 8192,
         "stream": False,
@@ -1691,7 +1715,7 @@ def _call_model_for_prompt(
             },
         ]
         repair_payload = {
-            "model": MODEL,
+            "model": get_model(),
             "temperature": 0.0,
             "max_tokens": 8192,
             "stream": False,
