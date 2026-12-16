@@ -574,12 +574,29 @@ def test_benchmark_deletion_only_metrics_average_end_to_end(monkeypatch, tmp_pat
     assert gh_payloads[0]["comments"][0]["side"] == "LEFT"
     assert gh_payloads[0]["comments"][0]["line"] == 4
 
-    # Auto-Fix contract excludes deletion-only LEFT findings safely
+    # Deleted/missing file excludes LEFT findings safely
+    assert autofix_contract.build_autofix_findings(
+        result["issues"], root_dir=str(tmp_path)
+    ) == []
+
+    # When target file exists on disk in workspace, LEFT findings pass into Auto-Fix
+    metrics_file = tmp_path / "benchmark" / "metrics.py"
+    metrics_file.parent.mkdir(parents=True, exist_ok=True)
+    metrics_file.write_text("def average(values):\n    return 0\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
     output_file = tmp_path / "github_output.txt"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
     review.write_github_outputs(result)
-    assert autofix_contract.build_autofix_findings(result["issues"]) == []
-    assert "has_bugs=false" in output_file.read_text(encoding="utf-8")
+    built = autofix_contract.build_autofix_findings(result["issues"])
+    assert len(built) == 1
+    assert built[0]["diff_side"] == "LEFT"
+    assert built[0]["diff_line"] == 4
+    assert "line" not in built[0]
+    out_text = output_file.read_text(encoding="utf-8")
+    assert "has_bugs=true" in out_text
+    assert "benchmark/metrics.py:4 (LEFT)" in out_text
 
 
 def test_benchmark_model_is_configurable_across_review_and_fixer(monkeypatch, tmp_path):

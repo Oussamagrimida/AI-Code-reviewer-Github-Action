@@ -498,8 +498,13 @@ def _format_finding_context(
     lines = text.splitlines()
     if not lines:
         return ""
+    raw_target = (
+        finding.get("line")
+        if finding.get("line") is not None
+        else finding.get("diff_line", 1)
+    )
     try:
-        target_line = int(finding.get("line", 1))
+        target_line = max(1, min(len(lines), int(raw_target)))
     except (TypeError, ValueError):
         target_line = 1
     start = max(1, target_line - context_lines)
@@ -2140,8 +2145,11 @@ obvious regressions or unrelated changes. Otherwise set verified to false.
 
 def _code_excerpt(content: bytes, line: int, radius: int = 8) -> list:
     lines = content.decode("utf-8", errors="replace").splitlines()
-    start = max(1, line - radius)
-    end = min(len(lines), line + radius)
+    if not lines:
+        return []
+    anchor = max(1, min(len(lines), line))
+    start = max(1, anchor - radius)
+    end = min(len(lines), anchor + radius)
     return [
         {"line": number, "text": lines[number - 1]}
         for number in range(start, end + 1)
@@ -2181,10 +2189,15 @@ def verify_fixes(
         path = finding["path"]
         if path not in original_contents or path not in updated_contents:
             raise ValidationError("independent verification context is incomplete")
-        finding_context.append({
+        anchor_line = (
+            finding.get("line")
+            if finding.get("line") is not None
+            else finding.get("diff_line", 1)
+        )
+        ctx_entry = {
             "id": finding["id"],
             "path": path,
-            "line": finding["line"],
+            "line": finding["line"] if "line" in finding else anchor_line,
             "category": finding["category"],
             "severity": finding["severity"],
             "confidence": finding["confidence"],
@@ -2192,12 +2205,16 @@ def verify_fixes(
             "impact": finding["impact"],
             "remediation": finding["remediation"],
             "before": _code_excerpt(
-                original_contents[path], finding["line"]
+                original_contents[path], anchor_line
             ),
             "after": _code_excerpt(
-                updated_contents[path], finding["line"]
+                updated_contents[path], anchor_line
             ),
-        })
+        }
+        if finding.get("diff_side") == "LEFT":
+            ctx_entry["diff_side"] = "LEFT"
+            ctx_entry["diff_line"] = finding["diff_line"]
+        finding_context.append(ctx_entry)
 
     verification_input = {
         "findings": finding_context,
@@ -2506,7 +2523,9 @@ def main():
         ]
         for idx, finding in enumerate(agent_findings, 1):
             path = finding.get("path", "unknown")
-            line = finding.get("line", "?")
+            diff_side = finding.get("diff_side", "RIGHT")
+            line = finding.get("line")
+            diff_line = finding.get("diff_line")
             category = finding.get("category", "unknown")
             severity = finding.get("severity", "unknown")
             body = finding.get("body") or ""
@@ -2517,10 +2536,15 @@ def main():
             )
             impact = finding.get("impact") or ""
             remediation = finding.get("remediation") or "(no remediation provided)"
+            location_label = (
+                f"LEFT (deleted original line {diff_line}; regression caused by deleted code)"
+                if diff_side == "LEFT"
+                else str(line if line is not None else "?")
+            )
             entry = (
                 f"\nFinding {idx}:"
                 f"\n  File:        {path}"
-                f"\n  Line:        {line}"
+                f"\n  Line:        {location_label}"
                 f"\n  Category:    {category} ({severity})"
                 f"\n  Explanation: {explanation}"
             )
@@ -2533,7 +2557,13 @@ def main():
                 finding, agent_workspace.get("original_contents", {})
             )
             if snippet:
-                entry += f"\n  Code context around line {line}:\n```text\n{snippet}\n```"
+                anchor_display = diff_line if diff_side == "LEFT" else line
+                context_heading = (
+                    f"Code context near deleted line {anchor_display}:"
+                    if diff_side == "LEFT"
+                    else f"Code context around line {anchor_display}:"
+                )
+                entry += f"\n  {context_heading}\n```text\n{snippet}\n```"
             task_lines.append(entry)
         task_lines += [
             "",

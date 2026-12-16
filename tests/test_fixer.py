@@ -2812,3 +2812,162 @@ def test_format_finding_context_targets_list_orders_not_patch_order():
     assert "L4:         if o.customer_id == customer_id or (status is None or o.status == status)" in snippet
     assert "def patch_order(" not in snippet
     assert "replace(order" not in snippet
+
+
+
+def test_left_finding_on_existing_file_passes_autofix_and_verifies(
+    git_repo, monkeypatch
+):
+    metrics = git_repo / "benchmark" / "metrics.py"
+    metrics.parent.mkdir(parents=True, exist_ok=True)
+    metrics.write_text(
+        "from decimal import Decimal\n\n"
+        "def average(values):\n"
+        "    samples = list(values)\n"
+        "    return sum(samples, Decimal('0')) / Decimal(len(samples))\n",
+        encoding="utf-8",
+    )
+    _git(git_repo, "add", "--", "benchmark/metrics.py")
+    _git(git_repo, "commit", "-m", "Add metrics module")
+
+    comments = []
+    _prepare_main_test(git_repo, monkeypatch, "test-token", comments)
+    left_findings = autofix_contract.build_autofix_findings(
+        [
+            {
+                "path": "benchmark/metrics.py",
+                "diff_side": "LEFT",
+                "diff_line": 4,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.95,
+                "body": "Restore empty-samples guard.",
+                "explanation": "Removed `if not samples: return None` causes division by zero.",
+                "impact": "InvalidOperation on empty iterable.",
+                "remediation": "Restore `if not samples: return None`.",
+            }
+        ],
+        root_dir=str(git_repo),
+    )
+    assert len(left_findings) == 1
+    assert left_findings[0]["diff_side"] == "LEFT"
+    assert "line" not in left_findings[0]
+    monkeypatch.setenv(
+        "REVIEW_FINDINGS_JSON",
+        autofix_contract.serialize_autofix_findings(left_findings),
+    )
+
+    captured_tasks = []
+
+    class LeftFixAgent:
+        def __init__(self, root):
+            self.root = root
+
+        def invoke(self, payload, **kwargs):
+            captured_tasks.append(payload["messages"][0]["content"])
+            (Path(self.root) / "benchmark" / "metrics.py").write_text(
+                "from decimal import Decimal\n\n"
+                "def average(values):\n"
+                "    samples = list(values)\n"
+                "    if not samples:\n"
+                "        return None\n"
+                "    return sum(samples, Decimal('0')) / Decimal(len(samples))\n",
+                encoding="utf-8",
+            )
+            return {"messages": []}
+
+    monkeypatch.setattr(
+        fixer, "build_agent", lambda allowed, root: LeftFixAgent(root)
+    )
+    verified_calls = []
+    monkeypatch.setattr(
+        fixer,
+        "verify_fixes",
+        lambda findings, orig, changed, patch, key: (
+            verified_calls.append(findings),
+            {"verified": True},
+        )[1],
+    )
+    pushed = []
+    monkeypatch.setattr(
+        fixer, "commit_and_push", lambda *args, **kwargs: pushed.append(args)
+    )
+
+    fixer.main()
+
+    assert len(captured_tasks) == 1
+    assert "LEFT (deleted original line 4; regression caused by deleted code)" in captured_tasks[0]
+    assert "Code context near deleted line 4:" in captured_tasks[0]
+    assert "L4:     samples = list(values)" in captured_tasks[0]
+    assert len(verified_calls) == 1
+    assert len(pushed) == 1
+
+
+def test_verify_fixes_accepts_left_finding_without_line(git_repo, monkeypatch):
+    metrics = git_repo / "benchmark" / "metrics.py"
+    metrics.parent.mkdir(parents=True, exist_ok=True)
+    original = (
+        b"from decimal import Decimal\n\n"
+        b"def average(values):\n"
+        b"    samples = list(values)\n"
+        b"    return sum(samples, Decimal('0')) / Decimal(len(samples))\n"
+    )
+    metrics.write_text(
+        "from decimal import Decimal\n\n"
+        "def average(values):\n"
+        "    samples = list(values)\n"
+        "    if not samples:\n"
+        "        return None\n"
+        "    return sum(samples, Decimal('0')) / Decimal(len(samples))\n",
+        encoding="utf-8",
+    )
+    _git(git_repo, "add", "--", "benchmark/metrics.py")
+    _git(git_repo, "commit", "-m", "Add fixed metrics")
+    left_finding = autofix_contract.build_autofix_findings(
+        [
+            {
+                "path": "benchmark/metrics.py",
+                "diff_side": "LEFT",
+                "diff_line": 5,
+                "category": "correctness",
+                "severity": "high",
+                "confidence": 0.95,
+                "body": "Restore guard.",
+                "explanation": "Removed guard causes ZeroDivisionError.",
+                "impact": "Crash.",
+                "remediation": "Restore check.",
+            }
+        ],
+        root_dir=str(git_repo),
+    )[0]
+
+    captured = {}
+
+    def fake_model_call(prompt, diff_text, headers, budget_tracker):
+        captured["diff"] = json.loads(diff_text)
+        return {
+            "verified": True,
+            "findings": [{
+                "id": left_finding["id"],
+                "fixed": True,
+                "confidence": 0.96,
+                "reason": "Empty-samples check restored.",
+            }],
+            "regressions": [],
+        }
+
+    monkeypatch.setattr(
+        fixer.llm_review, "_call_model_for_prompt", fake_model_call
+    )
+    res = fixer.verify_fixes(
+        [left_finding],
+        {"benchmark/metrics.py": original},
+        ["benchmark/metrics.py"],
+        "@@ -4,2 +4,4 @@\n+    if not samples:\n+        return None\n",
+        "nvidia-test-key",
+    )
+    assert res == {"verified": True}
+    f_ctx = captured["diff"]["findings"][0]
+    assert f_ctx["diff_side"] == "LEFT"
+    assert f_ctx["diff_line"] == 5
+    assert any("if not samples:" in row["text"] for row in f_ctx["after"])

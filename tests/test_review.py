@@ -1905,8 +1905,13 @@ def test_post_review_fallback_displays_left_and_right_locations(monkeypatch):
     assert "**benchmark/orders.py:12**" in fallback_body
 
 
-def test_left_finding_without_line_is_excluded_from_autofix():
-    from autofix_contract import build_autofix_findings, summarize_autofix_exclusions
+def test_left_finding_without_line_is_excluded_from_autofix(tmp_path):
+    from autofix_contract import (
+        build_autofix_findings,
+        parse_autofix_findings,
+        serialize_autofix_findings,
+        summarize_autofix_exclusions,
+    )
 
     left_issue = {
         "path": "benchmark/metrics.py",
@@ -1934,12 +1939,40 @@ def test_left_finding_without_line_is_excluded_from_autofix():
         "remediation": "Fix tax.",
     }
 
-    summary = summarize_autofix_exclusions([left_issue, right_issue])
-    built = build_autofix_findings([left_issue, right_issue])
+    # When benchmark/metrics.py does not exist on disk (e.g. deleted file), LEFT is excluded.
+    summary_missing = summarize_autofix_exclusions(
+        [left_issue, right_issue], root_dir=str(tmp_path)
+    )
+    built_missing = build_autofix_findings(
+        [left_issue, right_issue], root_dir=str(tmp_path)
+    )
+    assert summary_missing["eligible"] == 1
+    assert summary_missing["excluded"] == 1
+    assert summary_missing["ineligible_side"] == 1
+    assert len(built_missing) == 1
+    assert built_missing[0]["path"] == "benchmark/orders.py"
 
-    assert summary["eligible"] == 1
-    assert summary["excluded"] == 1
-    assert summary["ineligible_side"] == 1
-    assert len(built) == 1
-    assert built[0]["path"] == "benchmark/orders.py"
-    assert built[0]["line"] == 12
+    # When benchmark/metrics.py exists on disk, LEFT is eligible without fabricating line.
+    target = tmp_path / "benchmark" / "metrics.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("def average(values):\n    return 0\n", encoding="utf-8")
+
+    summary_present = summarize_autofix_exclusions(
+        [left_issue, right_issue], root_dir=str(tmp_path)
+    )
+    built_present = build_autofix_findings(
+        [left_issue, right_issue], root_dir=str(tmp_path)
+    )
+    assert summary_present["eligible"] == 2
+    assert summary_present["excluded"] == 0
+    assert len(built_present) == 2
+    assert built_present[0]["diff_side"] == "LEFT"
+    assert built_present[0]["diff_line"] == 3
+    assert "line" not in built_present[0]
+
+    parsed = parse_autofix_findings(
+        serialize_autofix_findings(built_present), root_dir=str(tmp_path)
+    )
+    assert len(parsed) == 2
+    assert parsed[0]["diff_side"] == "LEFT"
+    assert "line" not in parsed[0]

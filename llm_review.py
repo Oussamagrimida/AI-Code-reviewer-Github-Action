@@ -97,8 +97,9 @@ must contain exactly "summary" and "issues". Each issue must contain:
 when "diff_side" is "RIGHT"; omit "line" when "diff_side" is "LEFT"). All
 required text fields must be present; use an empty string for "impact" or
 "remediation" when there is no additional detail. Do not add fields or
-substitute "body" or "suggested_remediation". Keep the category within the
-values allowed for this pass.
+substitute "body" or "suggested_remediation". Keep the "category" strictly within
+the exact allowed enum values for this pass — never invent category names such
+as "reliability", "logic", "style", "ci", or "workflow".
 
 Every concrete defect stated in the summary must also appear as a corresponding
 structured issue in "issues"; do not report an actionable defect only in the

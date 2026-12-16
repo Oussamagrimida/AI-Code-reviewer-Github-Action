@@ -446,7 +446,8 @@ def write_github_outputs(review: dict):
 
     summary = "\n".join(
         (
-            f"- {issue['path']}:{issue['line']} "
+            f"- {issue['path']}:{_issue_diff_location(issue)[1]}"
+            f"{' (LEFT)' if _issue_diff_location(issue)[0] == 'LEFT' else ''} "
             f"[{issue.get('category', 'unknown')}] "
             f"[{issue.get('severity', 'info')}] "
             f"[{issue.get('confidence', 0):.0%}] "

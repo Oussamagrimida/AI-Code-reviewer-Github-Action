@@ -30,6 +30,12 @@ _REVIEW_ISSUE_FIELD_ORDER = (
 )
 _REVIEW_ISSUE_FIELDS = set(_REVIEW_ISSUE_FIELD_ORDER)
 _CONTRACT_FIELDS = _REVIEW_ISSUE_FIELDS | {"id", "fixable"}
+_LEFT_CONTRACT_FIELDS = (_REVIEW_ISSUE_FIELDS - {"line"}) | {
+    "diff_side",
+    "diff_line",
+    "id",
+    "fixable",
+}
 _MAX_CONTRACT_BYTES = 1024 * 1024
 
 
@@ -64,14 +70,34 @@ def is_authorized_path(path: str, root_dir: str = None) -> bool:
         return False
 
 
+def _target_file_exists(path: str, root_dir: str = None) -> bool:
+    if not is_authorized_path(path, root_dir):
+        return False
+    workspace = os.path.realpath(
+        root_dir or os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+    )
+    candidate = os.path.realpath(os.path.join(workspace, *path.split("/")))
+    return os.path.isfile(candidate)
+
+
 def _finding_id(issue: dict) -> str:
-    identity = json.dumps(
-        [
+    if issue.get("diff_side") == "LEFT":
+        identity_items = [
+            issue["path"],
+            "LEFT",
+            issue["diff_line"],
+            issue["category"],
+            issue["explanation"],
+        ]
+    else:
+        identity_items = [
             issue["path"],
             issue["line"],
             issue["category"],
             issue["explanation"],
-        ],
+        ]
+    identity = json.dumps(
+        identity_items,
         ensure_ascii=True,
         separators=(",", ":"),
     )
@@ -88,23 +114,36 @@ def _classify_finding_eligibility(
     if not isinstance(issue, dict):
         return "invalid_shape"
     diff_side = issue.get("diff_side")
-    if diff_side is not None and diff_side != "RIGHT":
+    if diff_side is not None and diff_side not in ("LEFT", "RIGHT"):
         return "ineligible_side"
     category = issue.get("category")
     severity = issue.get("severity")
     confidence = issue.get("confidence")
-    line = issue.get("line")
     if not isinstance(category, str) or category not in _AUTOFIX_CATEGORIES:
         return "ineligible_category"
     if not isinstance(severity, str) or severity not in _AUTOFIX_SEVERITIES:
         return "ineligible_severity"
+
+    if diff_side == "LEFT":
+        diff_line = issue.get("diff_line")
+        valid_loc = (
+            isinstance(diff_line, int)
+            and not isinstance(diff_line, bool)
+            and diff_line > 0
+        )
+    else:
+        line = issue.get("line")
+        valid_loc = (
+            isinstance(line, int)
+            and not isinstance(line, bool)
+            and line > 0
+        )
+
     if (
         isinstance(confidence, bool)
         or not isinstance(confidence, (int, float))
         or not (0 <= confidence <= 1)
-        or not isinstance(line, int)
-        or isinstance(line, bool)
-        or line <= 0
+        or not valid_loc
         or not all(
             isinstance(issue.get(field), str) and issue[field].strip()
             for field in ("path", "body", "explanation", "remediation")
@@ -114,8 +153,11 @@ def _classify_finding_eligibility(
         return "invalid_shape"
     if confidence < AUTOFIX_MIN_CONFIDENCE:
         return "below_confidence"
-    if check_path and not is_authorized_path(issue["path"], root_dir):
-        return "unauthorized_path"
+    if check_path:
+        if not is_authorized_path(issue["path"], root_dir):
+            return "unauthorized_path"
+        if diff_side == "LEFT" and not _target_file_exists(issue["path"], root_dir):
+            return "ineligible_side"
     return None
 
 
@@ -159,10 +201,19 @@ def build_autofix_findings(issues: list, root_dir: str = None) -> list:
     for issue in issues:
         if _classify_finding_eligibility(issue, root_dir=root_dir) is not None:
             continue
-        finding = {
-            field: issue[field]
-            for field in _REVIEW_ISSUE_FIELD_ORDER
-        }
+        if issue.get("diff_side") == "LEFT":
+            finding = {
+                field: issue[field]
+                for field in _REVIEW_ISSUE_FIELD_ORDER
+                if field != "line"
+            }
+            finding["diff_side"] = "LEFT"
+            finding["diff_line"] = issue["diff_line"]
+        else:
+            finding = {
+                field: issue[field]
+                for field in _REVIEW_ISSUE_FIELD_ORDER
+            }
         finding["id"] = _finding_id(finding)
         finding["fixable"] = True
         findings.append(finding)
@@ -188,7 +239,14 @@ def parse_autofix_findings(raw_findings: str, root_dir: str = None) -> list:
     validated = []
     seen_ids = set()
     for finding in findings:
-        if not isinstance(finding, dict) or set(finding) != _CONTRACT_FIELDS:
+        if not isinstance(finding, dict):
+            raise FindingContractError("a validated finding has an invalid shape")
+        expected_fields = (
+            _LEFT_CONTRACT_FIELDS
+            if finding.get("diff_side") == "LEFT"
+            else _CONTRACT_FIELDS
+        )
+        if set(finding) != expected_fields:
             raise FindingContractError("a validated finding has an invalid shape")
         if finding.get("fixable") is not True:
             raise FindingContractError("a finding is not marked as fixable")
@@ -203,6 +261,10 @@ def parse_autofix_findings(raw_findings: str, root_dir: str = None) -> list:
             raise FindingContractError("a finding identifier is invalid")
         seen_ids.add(finding["id"])
         if not is_authorized_path(finding["path"], root_dir):
+            continue
+        if finding.get("diff_side") == "LEFT" and not _target_file_exists(
+            finding["path"], root_dir
+        ):
             continue
         validated.append(dict(finding))
     return validated
