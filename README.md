@@ -225,6 +225,40 @@ DiffGuard exposes the following Action inputs:
 | `test-command` | No | — | JSON argv test command |
 | `allow-unverified-push` | No | `false` | Allow pushing without successful independent verification |
 | `max-fix-attempts` | No | `2` | Maximum configured fix attempts |
+| `diffguard-url` | No | — | Optional DiffGuard SaaS base URL. Reporting stays off when empty. |
+| `diffguard-token` | No | — | Optional DiffGuard repository credential (`dgac_<id>.<secret>`). Store it in GitHub Secrets. |
+
+### Optional: report results to DiffGuard SaaS
+
+DiffGuard SaaS can store your review results, findings and workflow status. This
+reporting is optional. Without the two inputs below, the Action behaves exactly
+as before.
+
+1. In DiffGuard, open the connected repository and create an Action credential.
+   Copy the `dgac_<id>.<secret>` value into a repository secret named
+   `DIFFGUARD_ACTION_TOKEN`. The secret is shown only once in your browser;
+   DiffGuard stores only an encrypted copy server-side.
+2. Add the base URL and token to your workflow:
+
+```yaml
+      - name: Run DiffGuard
+        uses: Oussamagrimida/AI-Code-reviewer-Github-Action@main
+        with:
+          nvidia-api-key: ${{ secrets.NVIDIA_API_KEY }}
+          diffguard-url: https://your-diffguard-domain.example
+          diffguard-token: ${{ secrets.DIFFGUARD_ACTION_TOKEN }}
+```
+
+Results are signed with HMAC-SHA256 and include a timestamp and a delivery id.
+The credential is scoped to one repository. The secret part is never sent in
+the request or printed in the log; the public key id travels in
+`X-DiffGuard-Key-Id`. If the credential is revoked, rotated, or used for a
+different repository, the result is rejected and the Action reports the
+failure. When Auto-Fix runs, lifecycle snapshots (eligibility, attempts,
+changed files, commits, test results, rollback status and independent
+verification status) are sent to the signed Auto-Fix endpoint and included in
+the final review result as a fallback. A commit without independent
+verification is reported as unverified, never as a verified fix.
 
 ### Recommended configuration
 

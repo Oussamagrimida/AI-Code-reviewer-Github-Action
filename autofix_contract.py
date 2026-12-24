@@ -193,6 +193,105 @@ def summarize_autofix_exclusions(issues: list, root_dir: str = None) -> dict:
     return counts
 
 
+def _stable_reference(issue, reason: str):
+    """Return a stable finding reference for any issue, or None if unusable."""
+    if not isinstance(issue, dict):
+        return None
+    path = issue.get("path") if isinstance(issue.get("path"), str) else None
+    if not path:
+        return None
+    identity = [
+        path,
+        issue.get("diff_side") if isinstance(issue.get("diff_side"), str) else None,
+        issue.get("line") if isinstance(issue.get("line"), int) and not isinstance(issue.get("line"), bool) else None,
+        issue.get("diff_line") if isinstance(issue.get("diff_line"), int) and not isinstance(issue.get("diff_line"), bool) else None,
+        issue.get("category") if isinstance(issue.get("category"), str) else None,
+        issue.get("severity") if isinstance(issue.get("severity"), str) else None,
+        issue.get("confidence") if isinstance(issue.get("confidence"), (int, float)) and not isinstance(issue.get("confidence"), bool) else None,
+        issue.get("explanation") if isinstance(issue.get("explanation"), str) else None,
+        issue.get("body") if isinstance(issue.get("body"), str) else None,
+        reason,
+    ]
+    encoded = json.dumps(identity, ensure_ascii=True, separators=(",", ":"))
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+    return f"finding-{digest}"
+
+
+def _safe_reference_path(path):
+    if not isinstance(path, str) or not path:
+        return None
+    if path.startswith(("/", "\\")) or "\\" in path or "\x00" in path:
+        return None
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return path
+
+
+def describe_autofix_findings(issues: list, root_dir: str = None) -> dict:
+    """Return stable references and exclusion reasons for review findings.
+
+    The result is safe to send to DiffGuard: it contains references, paths,
+    categories, severities, confidence and exclusion reason keys only.
+    """
+    if not isinstance(issues, list):
+        raise FindingContractError("validated findings must be an array")
+    eligible = []
+    excluded = []
+    for issue in issues:
+        reason = _classify_finding_eligibility(issue, root_dir=root_dir)
+        if reason is None:
+            if issue.get("diff_side") == "LEFT":
+                finding = {
+                    field: issue[field]
+                    for field in _REVIEW_ISSUE_FIELD_ORDER
+                    if field != "line"
+                }
+                finding["diff_side"] = "LEFT"
+                finding["diff_line"] = issue["diff_line"]
+            else:
+                finding = {field: issue[field] for field in _REVIEW_ISSUE_FIELD_ORDER}
+            finding["id"] = _finding_id(finding)
+            raw_line = issue.get("line")
+            if not isinstance(raw_line, int) or isinstance(raw_line, bool) or raw_line < 1:
+                raw_line = issue.get("diff_line")
+            line = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0 else None
+            eligible.append(
+                {
+                    "key": finding["id"],
+                    "path": issue["path"],
+                    "line": line,
+                    "category": issue["category"],
+                    "severity": issue["severity"],
+                    "confidence": float(issue["confidence"]),
+                }
+            )
+        else:
+            raw_line = issue.get("line") if isinstance(issue, dict) else None
+            if not isinstance(raw_line, int) or isinstance(raw_line, bool) or raw_line < 1:
+                raw_line = issue.get("diff_line") if isinstance(issue, dict) else None
+            line = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0 else None
+            category = issue.get("category") if isinstance(issue, dict) else None
+            severity = issue.get("severity") if isinstance(issue, dict) else None
+            confidence = issue.get("confidence") if isinstance(issue, dict) else None
+            excluded.append(
+                {
+                    "key": _stable_reference(issue, reason),
+                    "path": _safe_reference_path(issue.get("path") if isinstance(issue, dict) else None),
+                    "line": line,
+                    "category": category if category in _AUTOFIX_CATEGORIES else None,
+                    "severity": severity if severity in _AUTOFIX_SEVERITIES else None,
+                    "confidence": float(confidence)
+                    if isinstance(confidence, (int, float))
+                    and not isinstance(confidence, bool)
+                    and 0 <= confidence <= 1
+                    else None,
+                    "reason": reason,
+                }
+            )
+    return {"eligible": eligible, "excluded": excluded}
+
+
 def build_autofix_findings(issues: list, root_dir: str = None) -> list:
     if not isinstance(issues, list):
         raise FindingContractError("validated findings must be an array")
