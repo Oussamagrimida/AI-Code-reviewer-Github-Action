@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run DiffGuard AI Code Reviewer
-        uses: Oussamagrimida/AI-Code-reviewer-Github-Action@650b65369049bc107812fd3c2e689f26631f11b3 # diffguard-phase2-phase3-integration
+        uses: Oussamagrimida/AI-Code-reviewer-Github-Action@1a2c982763bab1f1c891493db7d99e307e67c8e5 # diffguard-phase2-phase3-integration
         with:
           nvidia-api-key: ${{ secrets.NVIDIA_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -128,7 +128,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref }}
 
       - name: Run DiffGuard AI Code Reviewer
-        uses: Oussamagrimida/AI-Code-reviewer-Github-Action@650b65369049bc107812fd3c2e689f26631f11b3 # diffguard-phase2-phase3-integration
+        uses: Oussamagrimida/AI-Code-reviewer-Github-Action@1a2c982763bab1f1c891493db7d99e307e67c8e5 # diffguard-phase2-phase3-integration
         with:
           nvidia-api-key: ${{ secrets.NVIDIA_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
