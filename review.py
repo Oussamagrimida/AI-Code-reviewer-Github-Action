@@ -11,10 +11,12 @@ from collections.abc import Mapping
 
 import requests
 
+import diffguard_report
 import llm_review
 from autofix_contract import (
     AUTOFIX_MIN_CONFIDENCE,
     build_autofix_findings,
+    describe_autofix_findings,
     serialize_autofix_findings,
     summarize_autofix_exclusions,
 )
@@ -480,6 +482,60 @@ def write_github_outputs(review: dict):
 
 
 
+def _autofix_enabled():
+    return os.environ.get("ENABLE_AUTOFIX", "").strip().lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+
+
+def _autofix_metadata(issues):
+    """Summarize Auto-Fix eligibility for optional DiffGuard reporting.
+
+    Counts and references only. No finding text is included.
+    """
+    enabled = _autofix_enabled()
+    try:
+        described = (
+            describe_autofix_findings(issues)
+            if isinstance(issues, list)
+            else {"eligible": [], "excluded": []}
+        )
+    except Exception:
+        described = {"eligible": [], "excluded": []}
+    eligible = described.get("eligible") or []
+    excluded = described.get("excluded") or []
+    reasons = {}
+    for item in excluded:
+        reason = item.get("reason")
+        if isinstance(reason, str) and reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+    status = (
+        "disabled"
+        if not enabled
+        else ("not_eligible" if not eligible else "running")
+    )
+    max_attempts = None
+    raw_max = os.environ.get("AUTOFIX_MAX_ATTEMPTS", "").strip()
+    if raw_max.isdigit() and 1 <= int(raw_max) <= 5:
+        max_attempts = int(raw_max)
+    return {
+        "enabled": enabled,
+        "status": status,
+        "maxAttempts": max_attempts,
+        "eligibleCount": len(eligible),
+        "excludedCount": len(excluded),
+        "exclusionReasons": reasons,
+        "eligibleFindings": eligible,
+        "excludedFindings": excluded,
+        "attempts": [],
+        "startedAt": None,
+        "completedAt": None,
+        "failureReason": None,
+    }
+
+
 def main():
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     pr_number = os.environ.get("PR_NUMBER", "")
@@ -507,8 +563,19 @@ def main():
     )
 
     if not files:
-        print("No changed files were returned by GitHub; skipping review.")
+        summary = (
+            "No changed files were returned by GitHub; review skipped."
+        )
+        print(summary)
         write_github_outputs({"issues": []})
+        diffguard_report.write_result_state(
+            status="completed",
+            head_sha=commit_id,
+            pr_info=pr_info,
+            summary=summary,
+            findings=[],
+            autofix=_autofix_metadata([]),
+        )
         return
 
     reviewable_files = [
@@ -516,11 +583,22 @@ def main():
         if isinstance(file.get("patch"), str) and file["patch"].strip()
     ]
     if not reviewable_files:
+        summary = (
+            "Changed files contained no reviewable diff; review skipped."
+        )
         print(
             "Changed files were returned, but none contained a reviewable "
             "diff; skipping model review."
         )
         write_github_outputs({"issues": []})
+        diffguard_report.write_result_state(
+            status="completed",
+            head_sha=commit_id,
+            pr_info=pr_info,
+            summary=summary,
+            findings=[],
+            autofix=_autofix_metadata([]),
+        )
         return
 
     print(
@@ -538,11 +616,20 @@ def main():
     latest_commit_id = latest_pr_info["head"]["sha"]
 
     if latest_commit_id != commit_id:
+        message = "PR head changed during review; review skipped."
         print(
             "PR head changed during review. "
             "Skipping review."
         )
         write_github_outputs({"issues": []})
+        diffguard_report.write_result_state(
+            status="failed",
+            head_sha=commit_id,
+            pr_info=pr_info,
+            error={"code": "head_changed", "message": message},
+            findings=[],
+            autofix=_autofix_metadata([]),
+        )
         return
 
     if not review_result["issues"]:
@@ -551,6 +638,14 @@ def main():
             "skipping review publication and auto-fix."
         )
         write_github_outputs(review_result)
+        diffguard_report.write_result_state(
+            status="completed",
+            head_sha=commit_id,
+            pr_info=pr_info,
+            summary=review_result.get("summary") or "No issues found.",
+            findings=[],
+            autofix=_autofix_metadata([]),
+        )
         return
 
     print(
@@ -567,7 +662,29 @@ def main():
     )
 
     write_github_outputs(review_result)
+    diffguard_report.write_result_state(
+        status="completed",
+        head_sha=commit_id,
+        pr_info=pr_info,
+        summary=review_result.get("summary") or "Review completed.",
+        findings=review_result.get("issues", []),
+        autofix=_autofix_metadata(review_result.get("issues", [])),
+    )
 
+
+
+def _record_report_failure(code, message):
+    try:
+        diffguard_report.write_result_state(
+            status="failed",
+            error={"code": code, "message": message},
+            autofix=_autofix_metadata([]),
+        )
+    except Exception as exc:
+        print(
+            f"Could not write DiffGuard report state ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
 
 
 def run():
@@ -575,6 +692,7 @@ def run():
         main()
 
     except llm_review.ReviewValidationError as e:
+        _record_report_failure("review_validation", str(e))
         print(
             f"Invalid NVIDIA model output: {e}",
             file=sys.stderr,
@@ -582,6 +700,14 @@ def run():
         sys.exit(1)
 
     except llm_review.NVIDIAAPIError as e:
+        message = str(e)
+        lower_message = message.lower()
+        code = (
+            "timeout"
+            if "timeout" in lower_message or "timed out" in lower_message
+            else "nvidia_api"
+        )
+        _record_report_failure(code, message)
         print(
             f"NVIDIA API failure: {e}",
             file=sys.stderr,
@@ -589,6 +715,7 @@ def run():
         sys.exit(1)
 
     except GitHubMetadataError as e:
+        _record_report_failure("github_metadata", str(e))
         print(
             f"Invalid pull request metadata: {e}",
             file=sys.stderr,
@@ -596,13 +723,31 @@ def run():
         sys.exit(1)
 
     except GitHubAPIError as e:
+        message = str(e)
+        lower_message = message.lower()
+        code = (
+            "timeout"
+            if "timeout" in lower_message or "timed out" in lower_message
+            else "github_api"
+        )
+        _record_report_failure(code, message)
         print(
             f"GitHub API failure: {e}",
             file=sys.stderr,
         )
         sys.exit(1)
 
+    except KeyboardInterrupt:
+        _record_report_failure("cancelled", "Workflow run was cancelled.")
+        print("Review cancelled.", file=sys.stderr)
+        sys.exit(130)
+
     except Exception as e:
+        message = (
+            f"Review failed due to an internal error "
+            f"({type(e).__name__})."
+        )
+        _record_report_failure("internal", message)
         print(
             f"Review failed due to an internal error "
             f"({type(e).__name__}).",

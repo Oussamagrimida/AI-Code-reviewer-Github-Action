@@ -25,9 +25,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 import requests
 
+import diffguard_report
 import llm_review
 from autofix_contract import (
     FindingContractError,
@@ -1804,6 +1806,7 @@ def commit_and_push(
             rollback_verified=rollback_verified,
             rollback_state=rollback_state,
         )
+    return committed_head
 
 
 def post_comment(repo: str, pr_number: str, token: str, body: str):
@@ -2320,24 +2323,377 @@ def _log_agent_exception(stage: str, error: Exception, secrets: list):
     )
 
 
+_AUTOFIX_REPORT = None
+_AUTOFIX_SECRETS = []
+_AUTOFIX_FINDING_KEYS = []
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _safe_report_text(value, max_chars=500):
+    text = "" if value is None else str(value)
+    try:
+        text = _redact_sensitive_text(text, _AUTOFIX_SECRETS)
+    except Exception:
+        pass
+    try:
+        text = diffguard_report.sanitize_text(text, _AUTOFIX_SECRETS, max_chars)
+    except Exception:
+        text = text[:max_chars]
+    return text or None
+
+
+def _autofix_publish():
+    if _AUTOFIX_REPORT is None:
+        return
+    try:
+        diffguard_report.publish_autofix_state(_AUTOFIX_REPORT, _AUTOFIX_SECRETS)
+    except Exception:
+        pass
+
+
+def _autofix_report_base(agent_findings=None):
+    metadata = diffguard_report.read_review_autofix_metadata() or {}
+    eligible = []
+    if isinstance(agent_findings, list):
+        for finding in agent_findings:
+            if not isinstance(finding, dict):
+                continue
+            key = finding.get("id")
+            if not isinstance(key, str) or not key:
+                continue
+            raw_line = finding.get("line")
+            if not isinstance(raw_line, int) or isinstance(raw_line, bool) or raw_line < 1:
+                raw_line = finding.get("diff_line")
+            line = (
+                raw_line
+                if isinstance(raw_line, int)
+                and not isinstance(raw_line, bool)
+                and raw_line > 0
+                else None
+            )
+            eligible.append(
+                {
+                    "key": key,
+                    "path": finding.get("path"),
+                    "line": line,
+                    "category": finding.get("category"),
+                    "severity": finding.get("severity"),
+                    "confidence": finding.get("confidence"),
+                }
+            )
+    if not eligible and isinstance(metadata.get("eligibleFindings"), list):
+        eligible = metadata["eligibleFindings"]
+    excluded = metadata.get("excludedFindings")
+    if not isinstance(excluded, list):
+        excluded = []
+    reasons = metadata.get("exclusionReasons")
+    clean_reasons = {}
+    if isinstance(reasons, dict):
+        for key, value in reasons.items():
+            if (
+                isinstance(key, str)
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+                and value > 0
+            ):
+                clean_reasons[key] = value
+    return {
+        "enabled": True,
+        "status": "running",
+        "maxAttempts": None,
+        "eligibleCount": len(eligible),
+        "excludedCount": len(excluded),
+        "exclusionReasons": clean_reasons,
+        "eligibleFindings": eligible,
+        "excludedFindings": excluded,
+        "attempts": [],
+        "startedAt": _now_iso(),
+        "completedAt": None,
+        "failureReason": None,
+    }
+
+
+def _autofix_report_start(agent_findings, max_attempts):
+    global _AUTOFIX_REPORT, _AUTOFIX_FINDING_KEYS
+    if not diffguard_report.reporting_enabled():
+        _AUTOFIX_REPORT = None
+        _AUTOFIX_FINDING_KEYS = []
+        return
+    state = _autofix_report_base(agent_findings)
+    state["maxAttempts"] = max_attempts
+    _AUTOFIX_REPORT = state
+    _AUTOFIX_FINDING_KEYS = [
+        item["key"]
+        for item in state["eligibleFindings"]
+        if isinstance(item, dict) and isinstance(item.get("key"), str)
+    ]
+    _autofix_publish()
+
+
+def _autofix_report_finish(status, failure_reason=None):
+    global _AUTOFIX_REPORT
+    if _AUTOFIX_REPORT is None:
+        return
+    state = _AUTOFIX_REPORT
+    state["status"] = status
+    if failure_reason:
+        state["failureReason"] = _safe_report_text(failure_reason, 500)
+    if status in ("succeeded", "unverified"):
+        state["failureReason"] = None
+    if status in ("succeeded", "unverified", "failed", "rolled_back", "skipped"):
+        state["completedAt"] = _now_iso()
+    if status in ("failed", "rolled_back") and not state.get("failureReason"):
+        reasons = [
+            attempt.get("failureReason")
+            for attempt in state.get("attempts", [])
+            if isinstance(attempt, dict) and attempt.get("failureReason")
+        ]
+        state["failureReason"] = reasons[-1] if reasons else "autofix_failed"
+    _autofix_publish()
+    _AUTOFIX_REPORT = None
+
+
+def _autofix_report_skip(reason, status="skipped"):
+    global _AUTOFIX_REPORT
+    if not diffguard_report.reporting_enabled():
+        return
+    if _AUTOFIX_REPORT is None:
+        _AUTOFIX_REPORT = _autofix_report_base(None)
+    _autofix_report_finish(status, reason)
+
+
+def _current_report_attempt():
+    if _AUTOFIX_REPORT is None:
+        return None
+    attempts = _AUTOFIX_REPORT.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return None
+    return attempts[-1]
+
+
+def _attempt_begin(attempt_number):
+    if _AUTOFIX_REPORT is None:
+        return
+    _AUTOFIX_REPORT["attempts"].append(
+        {
+            "attemptNumber": attempt_number,
+            "status": "running",
+            "findingKeys": list(_AUTOFIX_FINDING_KEYS),
+            "changedFiles": [],
+            "commitSha": None,
+            "commitUrl": None,
+            "startedAt": _now_iso(),
+            "completedAt": None,
+            "failureReason": None,
+            "rollbackStatus": None,
+            "test": None,
+            "verification": None,
+        }
+    )
+    _autofix_publish()
+
+
+def _attempt_set_changed_files(changed_files):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    files = []
+    for path in sorted(set(changed_files)):
+        if isinstance(path, str) and path and path not in files:
+            files.append(path)
+    attempt["changedFiles"] = files[:200]
+    _autofix_publish()
+
+
+def _attempt_set_test(result, has_test_command, test_command):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    passed = bool(result.get("passed"))
+    timed_out = bool(result.get("timed_out"))
+    exit_code = result.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        exit_code = None
+    if passed:
+        status = "passed"
+        reason = None
+    elif timed_out:
+        status = "failed"
+        reason = "test_command_timed_out"
+    elif exit_code is None:
+        status = "error"
+        reason = "test_command_failed_to_start"
+    else:
+        status = "failed"
+        reason = f"test_command_exit_code_{exit_code}"
+    output = _safe_report_text(result.get("output"), 2000)
+    command = (
+        diffguard_report.safe_command(test_command, _AUTOFIX_SECRETS)
+        if has_test_command
+        else None
+    )
+    attempt["test"] = {
+        "kind": "test" if has_test_command else "basic_validation",
+        "command": command,
+        "status": status,
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+        "output": output,
+        "failureReason": reason,
+    }
+    _autofix_publish()
+
+
+def _attempt_set_test_error(reason, has_test_command=True):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    attempt["test"] = {
+        "kind": "test" if has_test_command else "basic_validation",
+        "command": None,
+        "status": "error",
+        "exitCode": None,
+        "timedOut": False,
+        "output": None,
+        "failureReason": _safe_report_text(reason, 500)
+        or "test_command_failed_to_start",
+    }
+    _autofix_publish()
+
+
+def _attempt_set_verification(status, reason=None):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    attempt["verification"] = {
+        "status": status,
+        "failureReason": _safe_report_text(reason, 500) if reason else None,
+        "completedAt": _now_iso()
+        if status in ("passed", "failed", "unavailable")
+        else None,
+    }
+    _autofix_publish()
+
+
+def _attempt_set_failure(reason):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    if reason:
+        attempt["failureReason"] = _safe_report_text(reason, 500)
+    _autofix_publish()
+
+
+def _attempt_rollback(verified, reason=None):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    attempt["rollbackStatus"] = "verified" if verified else "not_verified"
+    if reason and not attempt.get("failureReason"):
+        attempt["failureReason"] = _safe_report_text(reason, 500)
+    if attempt.get("status") == "running":
+        attempt["status"] = "rolled_back" if verified else "failed"
+        attempt["completedAt"] = _now_iso()
+    if attempt["status"] == "rolled_back" and not attempt.get("failureReason"):
+        attempt["failureReason"] = "attempt_rolled_back"
+    if attempt["status"] == "failed" and not attempt.get("failureReason"):
+        attempt["failureReason"] = (
+            "rollback_not_verified" if not verified else "attempt_failed"
+        )
+    _autofix_publish()
+
+
+def _attempt_fail_without_rollback(reason):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return
+    attempt["failureReason"] = _safe_report_text(reason, 500) or "attempt_failed"
+    if attempt.get("status") == "running":
+        attempt["status"] = "failed"
+        attempt["completedAt"] = _now_iso()
+        attempt["rollbackStatus"] = "not_needed"
+    _autofix_publish()
+
+
+def _attempt_commit(repo, commit_sha):
+    attempt = _current_report_attempt()
+    if not attempt:
+        return False
+    sha = (
+        commit_sha
+        if isinstance(commit_sha, str)
+        and re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha)
+        else None
+    )
+    if not sha:
+        attempt["failureReason"] = "commit_sha_unavailable"
+        if attempt.get("status") == "running":
+            attempt["status"] = "failed"
+            attempt["completedAt"] = _now_iso()
+            attempt["rollbackStatus"] = "not_needed"
+        _autofix_publish()
+        return False
+    sha = sha.lower()
+    verification = attempt.get("verification") or {}
+    verification_status = (
+        verification.get("status") if isinstance(verification, dict) else None
+    )
+    if verification_status not in (None, "passed", "not_performed"):
+        attempt["failureReason"] = "verification_did_not_pass"
+        if attempt.get("status") == "running":
+            attempt["status"] = "failed"
+            attempt["completedAt"] = _now_iso()
+            attempt["rollbackStatus"] = "not_needed"
+        _autofix_publish()
+        return False
+    attempt["commitSha"] = sha
+    attempt["commitUrl"] = f"https://github.com/{repo}/commit/{sha}"
+    if verification_status == "passed":
+        attempt["status"] = "succeeded"
+    else:
+        if not attempt.get("verification"):
+            attempt["verification"] = {
+                "status": "not_performed",
+                "failureReason": None,
+                "completedAt": None,
+            }
+        attempt["status"] = "unverified"
+    attempt["completedAt"] = _now_iso()
+    attempt["failureReason"] = None
+    _autofix_publish()
+    return True
+
+
 def main():
+    global _AUTOFIX_REPORT, _AUTOFIX_SECRETS, _AUTOFIX_FINDING_KEYS
+    _AUTOFIX_REPORT = None
+    _AUTOFIX_SECRETS = []
+    _AUTOFIX_FINDING_KEYS = []
     findings_json = os.environ.get("REVIEW_FINDINGS_JSON", "").strip()
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     pr_number = os.environ.get("PR_NUMBER", "")
     token = os.environ.get("GITHUB_TOKEN", "")
+    _AUTOFIX_SECRETS = [token] if token else []
     branch = os.environ.get("PR_HEAD_REF", "")
 
     if not findings_json:
+        _autofix_report_skip("no_validated_findings")
         print("No validated auto-fix findings -- skipping auto-fix.")
         return
 
     if not _is_valid_repo(repo) or not _is_valid_pr_number(pr_number):
+        _autofix_report_skip("invalid_repository_or_pull_request")
         print("Invalid repository or pull request number -- skipping auto-fix.")
         return
     if not token:
+        _autofix_report_skip("missing_github_token")
         print("Missing GitHub token -- skipping auto-fix.")
         return
     if not _is_valid_branch(branch):
+        _autofix_report_skip("invalid_branch")
         post_comment(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix skipped\n\n"
@@ -2350,6 +2706,7 @@ def main():
     try:
         agent_findings = parse_autofix_findings(findings_json)
     except FindingContractError:
+        _autofix_report_skip("invalid_finding_contract")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix skipped\n\n"
@@ -2359,6 +2716,7 @@ def main():
         print("The validated finding contract was rejected.")
         return
     if not agent_findings:
+        _autofix_report_skip("no_eligible_findings", "not_eligible")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix not started\n\n"
@@ -2385,6 +2743,7 @@ def main():
             os.environ.get("AUTOFIX_MAX_ATTEMPTS", "2")
         )
     except ValidationError as error:
+        _autofix_report_skip(f"configuration_rejected: {error}")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2393,6 +2752,7 @@ def main():
         print(f"Auto-fix configuration rejected: {error}")
         return
 
+    _autofix_report_start(agent_findings, max_attempts)
     allowed_paths = sorted({finding["path"] for finding in agent_findings})
 
     try:
@@ -2400,6 +2760,7 @@ def main():
             repo, pr_number, branch, token
         )
     except ValidationError as e:
+        _autofix_report_skip(f"pull_request_validation_failed: {e}")
         post_comment(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix skipped\n\n"
@@ -2409,6 +2770,7 @@ def main():
         return
 
     if not _verify_repository_checkout(repo):
+        _autofix_report_skip("checkout_repository_mismatch")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2419,6 +2781,7 @@ def main():
         return
 
     if _git_head_sha().lower() != expected_head_sha.lower():
+        _autofix_report_skip("checkout_head_mismatch")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2431,9 +2794,11 @@ def main():
     try:
         initial_status = _git_status_entries()
     except Exception:
+        _autofix_report_skip("git_status_unavailable")
         print("Could not verify a clean Git working tree.")
         return
     if initial_status:
+        _autofix_report_skip("working_tree_not_clean")
         print("Git working tree is not clean -- skipping auto-fix.")
         _report(
             repo, pr_number, token,
@@ -2446,6 +2811,7 @@ def main():
     try:
         _remove_checkout_auth_header()
     except RuntimeError:
+        _autofix_report_skip("checkout_auth_sanitize_failed")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2463,6 +2829,7 @@ def main():
         ):
             raise RuntimeError("The checkout changed during initialization.")
     except Exception:
+        _autofix_report_skip("checkout_integrity_failed")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2481,6 +2848,7 @@ def main():
         api_key = os.environ.get("NVIDIA_API_KEY", "")
         agent = build_agent(allowed_paths, sandbox.name)
     except Exception:
+        _autofix_report_skip("agent_initialization_failed", "failed")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2494,18 +2862,22 @@ def main():
     # of the agent's tools and all later test subprocess environments.
     os.environ.pop("NVIDIA_API_KEY", None)
     os.environ.pop("GITHUB_TOKEN", None)
+    _AUTOFIX_SECRETS = [s for s in (token, api_key) if s]
 
     feedback = ""
     generated_any = False
     last_test_result = None
     last_patch = ""
     for attempt in range(1, max_attempts + 1):
+        _attempt_begin(attempt)
         try:
             _reset_agent_workspace(agent_workspace)
         except Exception as error:
             _log_agent_exception(
                 "workspace reset", error, [token, api_key]
             )
+            _attempt_fail_without_rollback("agent_workspace_reset_failed")
+            _autofix_report_finish("failed", "agent_workspace_reset_failed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2600,7 +2972,9 @@ def main():
             print("Auto-fix stage: changed-file validation")
             changed_files = get_changed_files()
             if not changed_files:
+                _attempt_fail_without_rollback("no_changes_generated")
                 if not generated_any:
+                    _autofix_report_finish("failed", "no_applicable_fix_generated")
                     _report(
                         repo, pr_number, token,
                         "### \U0001F916 Auto-fix completed\n\n"
@@ -2609,6 +2983,7 @@ def main():
                     )
                     print("Agent made no file changes.")
                 else:
+                    _autofix_report_finish("rolled_back", "all_attempts_failed_no_changes")
                     _report(
                         repo, pr_number, token,
                         "### \U0001F916 Auto-fix attempts exhausted\n\n"
@@ -2619,15 +2994,19 @@ def main():
                 return
 
             generated_any = True
+            _attempt_set_changed_files(changed_files)
             _verify_changes_authorized(changed_files, allowed_paths)
             failure_stage = "patch validation"
             print("Auto-fix stage: patch validation")
             last_patch = _validate_patch_scope(changed_files, allowed_paths)
         except PatchValidationError as error:
             _log_agent_exception(failure_stage, error, [token, api_key])
+            _attempt_set_failure(f"patch_validation_failed: {error}")
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "patch_validation_failed")
+                _autofix_report_finish("failed", "patch_validation_failed")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2637,6 +3016,7 @@ def main():
                 )
                 print("Patch validation failed; rollback was not verified.")
                 return
+            _attempt_rollback(True, "patch_validation_failed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix rejected\n\n"
@@ -2644,12 +3024,16 @@ def main():
                 "It was rolled back; no tests, commit, or push were performed.",
             )
             print("Generated patch failed bounded safety checks and was rolled back.")
+            _autofix_report_finish("rolled_back", "patch_validation_failed")
             return
         except ValidationError as error:
             _log_agent_exception(failure_stage, error, [token, api_key])
+            _attempt_set_failure(f"unauthorized_change_rejected: {error}")
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "unauthorized_change_rejected")
+                _autofix_report_finish("failed", "unauthorized_change_rejected")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2659,6 +3043,7 @@ def main():
                 )
                 print("Unauthorized changes detected; rollback failed.")
                 return
+            _attempt_rollback(True, "unauthorized_change_rejected")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix rejected\n\n"
@@ -2667,12 +3052,16 @@ def main():
                 "were performed.",
             )
             print("Unauthorized changes detected and rolled back.")
+            _autofix_report_finish("rolled_back", "unauthorized_change_rejected")
             return
         except AgentLoopError as error:
             _log_agent_exception(failure_stage, error, [token, api_key])
+            _attempt_set_failure("agent_loop_detected")
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "agent_loop_detected")
+                _autofix_report_finish("failed", "agent_loop_detected")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2687,6 +3076,7 @@ def main():
                     "Rollback was not verified."
                 )
                 return
+            _attempt_rollback(True, "agent_loop_detected")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2699,6 +3089,7 @@ def main():
                 "[type=AgentLoopError]: Agent stopped by circuit breaker; "
                 "changes were rolled back."
             )
+            _autofix_report_finish("rolled_back", "agent_loop_detected")
             return
         except Exception as error:
             # Detect LangGraph GraphRecursionError explicitly for accurate
@@ -2714,6 +3105,7 @@ def main():
             )
             if is_recursion_limit:
                 _log_agent_exception(failure_stage, error, [token, api_key])
+                _attempt_set_failure("agent_step_limit_reached")
                 try:
                     _rollback_attempt(initial_state)
                 except Exception:
@@ -2730,7 +3122,10 @@ def main():
                         f"step limit ({_AGENT_RECURSION_LIMIT} graph transitions). "
                         "Rollback was not verified."
                     )
+                    _attempt_rollback(False, "agent_step_limit_reached")
+                    _autofix_report_finish("failed", "agent_step_limit_reached")
                     return
+                _attempt_rollback(True, "agent_step_limit_reached")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2744,11 +3139,14 @@ def main():
                     f"step limit ({_AGENT_RECURSION_LIMIT} graph transitions). "
                     "Changes were rolled back."
                 )
+                _autofix_report_finish("rolled_back", "agent_step_limit_reached")
                 return
             _log_agent_exception(failure_stage, error, [token, api_key])
+            _attempt_set_failure("agent_execution_failed")
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "agent_execution_failed")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2757,7 +3155,9 @@ def main():
                     "push was attempted.",
                 )
                 print("Execution failed and rollback could not be verified.")
+                _autofix_report_finish("failed", "agent_execution_failed")
                 return
+            _attempt_rollback(True, "agent_execution_failed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2765,6 +3165,7 @@ def main():
                 "nothing was tested, committed, or pushed.",
             )
             print("The fixing agent failed; changes were rolled back.")
+            _autofix_report_finish("rolled_back", "agent_execution_failed")
             return
 
         try:
@@ -2773,6 +3174,7 @@ def main():
                 _state_metadata_without_index(state_before_test)
                 != _state_metadata_without_index(initial_state)
             ):
+                _attempt_rollback(False, "git_metadata_changed_before_tests")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix stopped safely\n\n"
@@ -2781,6 +3183,7 @@ def main():
                     "required. No retry, commit, or push was attempted.",
                 )
                 print("Git metadata changed before test execution.")
+                _autofix_report_finish("failed", "git_metadata_changed_before_tests")
                 return
             initial_state = _with_current_index_metadata(
                 initial_state, state_before_test
@@ -2791,10 +3194,14 @@ def main():
             else:
                 print("Auto-fix stage: basic validation")
                 last_test_result = _run_basic_validation(changed_files)
+            _attempt_set_test(last_test_result, has_test_command, test_command)
         except Exception:
+            _attempt_set_test_error("test_command_failed_to_start", has_test_command)
+            _attempt_set_failure("test_execution_failed")
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "test_execution_failed")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2803,7 +3210,9 @@ def main():
                     "or push was attempted.",
                 )
                 print("Test infrastructure failed and rollback was not verified.")
+                _autofix_report_finish("failed", "test_execution_failed")
                 return
+            _attempt_rollback(True, "test_execution_failed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2812,11 +3221,13 @@ def main():
                 "rolled back; nothing was committed or pushed.",
             )
             print("The configured test command could not start.")
+            _autofix_report_finish("rolled_back", "test_execution_failed")
             return
 
         try:
             state_after_test = _working_tree_state()
         except Exception:
+            _attempt_rollback(False, "checkout_integrity_after_tests")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix stopped safely\n\n"
@@ -2825,12 +3236,14 @@ def main():
                 "is required. No retry, commit, or push was attempted.",
             )
             print("Git checkout integrity could not be verified after tests.")
+            _autofix_report_finish("failed", "checkout_integrity_after_tests")
             return
 
         if (
             _state_metadata(state_after_test)
             != _state_metadata(state_before_test)
         ):
+            _attempt_rollback(False, "test_command_changed_git_metadata")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix stopped safely\n\n"
@@ -2839,12 +3252,14 @@ def main():
                 "is required. No retry, commit, or push was attempted.",
             )
             print("Test command changed Git metadata.")
+            _autofix_report_finish("failed", "test_command_changed_git_metadata")
             return
 
         if state_after_test != state_before_test:
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "test_command_changed_checkout_state")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2853,7 +3268,9 @@ def main():
                     "commit, or push was attempted.",
                 )
                 print("Test command changed checkout state; rollback failed.")
+                _autofix_report_finish("failed", "test_command_changed_checkout_state")
                 return
+            _attempt_rollback(True, "test_command_changed_checkout_state")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix stopped safely\n\n"
@@ -2862,6 +3279,7 @@ def main():
                 "retried, committed, or pushed.",
             )
             print("Test command changed checkout state.")
+            _autofix_report_finish("rolled_back", "test_command_changed_checkout_state")
             return
 
         if last_test_result["passed"]:
@@ -2879,9 +3297,14 @@ def main():
                 )
             except Exception as error:
                 _log_agent_exception(failure_stage, error, [token, api_key])
+                _attempt_set_verification(
+                    "unavailable", "verification_execution_failed"
+                )
+                _attempt_set_failure("verification_execution_failed")
                 try:
                     _rollback_attempt(initial_state)
                 except Exception:
+                    _attempt_rollback(False, "verification_execution_failed")
                     _report(
                         repo, pr_number, token,
                         "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2890,7 +3313,9 @@ def main():
                         "commit or push was attempted.",
                     )
                     print("Independent verification failed; rollback was not verified.")
+                    _autofix_report_finish("failed", "verification_execution_failed")
                     return
+                _attempt_rollback(True, "verification_execution_failed")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix stopped safely\n\n"
@@ -2898,10 +3323,14 @@ def main():
                     "Changes were rolled back; nothing was committed or pushed.",
                 )
                 print("Independent verification could not be completed.")
+                _autofix_report_finish("rolled_back", "verification_execution_failed")
                 return
 
             if verification["verified"]:
+                _attempt_set_verification("passed")
                 break
+
+            _attempt_set_verification("failed", "independent_verification_not_confirmed")
 
             feedback = (
                 "Independent verification did not confirm that every finding "
@@ -2911,6 +3340,7 @@ def main():
             try:
                 _rollback_attempt(initial_state)
             except Exception:
+                _attempt_rollback(False, "independent_verification_failed")
                 _report(
                     repo, pr_number, token,
                     "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2919,7 +3349,10 @@ def main():
                     "required; no commit or push was attempted.",
                 )
                 print("Verification rejected the fix; rollback was not verified.")
+                _autofix_report_finish("failed", "independent_verification_failed")
                 return
+
+            _attempt_rollback(True, "independent_verification_failed")
 
             if attempt == max_attempts:
                 _report(
@@ -2931,6 +3364,7 @@ def main():
                     "or pushed.",
                 )
                 print("All configured fix attempts failed independent verification.")
+                _autofix_report_finish("rolled_back", "independent_verification_failed")
                 return
             continue
 
@@ -2947,9 +3381,11 @@ def main():
             [token, api_key],
         )
         feedback = _attempt_failure_text(failure_result, attempt)
+        _attempt_set_failure("test_validation_failed")
         try:
             _rollback_attempt(initial_state)
         except Exception:
+            _attempt_rollback(False, "test_validation_failed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2958,7 +3394,10 @@ def main():
                 "attempted.",
             )
             print("Test validation failed and rollback was not verified.")
+            _autofix_report_finish("failed", "test_validation_failed")
             return
+
+        _attempt_rollback(True, "test_validation_failed")
 
         if attempt == max_attempts:
             if has_test_command:
@@ -2979,12 +3418,15 @@ def main():
                     "was rolled back; nothing was committed or pushed.",
                 )
                 print("All configured fix attempts failed basic validation.")
+            _autofix_report_finish("rolled_back", "test_validation_failed")
             return
 
     if not has_test_command and not allow_unverified_push:
+        _attempt_set_failure("unverified_push_not_allowed")
         try:
             _rollback_attempt(initial_state)
         except Exception:
+            _attempt_rollback(False, "unverified_push_not_allowed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -2992,8 +3434,10 @@ def main():
                 "Manual inspection is required; no commit or push was attempted.",
             )
             print("Rollback could not be verified for unverified push.")
+            _autofix_report_finish("failed", "unverified_push_not_allowed")
             return
 
+        _attempt_rollback(True, "unverified_push_not_allowed")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix generated (not pushed)\n\n"
@@ -3005,6 +3449,7 @@ def main():
             "or configure `test-command` with your project's test runner.",
         )
         print("Auto-fix passed basic validation but was not pushed because allow-unverified-push is false.")
+        _autofix_report_finish("rolled_back", "unverified_push_not_allowed")
         return
 
     try:
@@ -3012,12 +3457,21 @@ def main():
         validate_pull_request(repo, pr_number, branch, token, expected_head_sha)
         if _git_head_sha().lower() != expected_head_sha.lower():
             raise ValidationError("the checkout head changed")
-        commit_and_push(
+        committed_sha = commit_and_push(
             branch, token, repo, allowed_paths,
             pr_number=pr_number,
             expected_head_sha=expected_head_sha,
             expected_state=initial_state,
         )
+        if _AUTOFIX_REPORT is not None:
+            if _attempt_commit(repo, committed_sha):
+                attempt = _current_report_attempt() or {}
+                if attempt.get("status") == "succeeded":
+                    _autofix_report_finish("succeeded")
+                else:
+                    _autofix_report_finish("unverified")
+            else:
+                _autofix_report_finish("failed", "commit_sha_unavailable")
     except PushFailure as failure:
         try:
             if not failure.rollback_verified or failure.rollback_state is None:
@@ -3030,6 +3484,7 @@ def main():
             ):
                 raise RuntimeError("The local rollback state changed.")
         except Exception:
+            _attempt_rollback(False, "push_outcome_unknown")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix push outcome unknown\n\n"
@@ -3038,8 +3493,11 @@ def main():
                 "manually before retrying.",
             )
             print("Push outcome is unknown; local rollback was not verified.")
+            _autofix_report_finish("failed", "push_outcome_unknown")
             return
         if failure.outcome_uncertain:
+            _attempt_rollback(True, "push_outcome_unknown")
+            _autofix_report_finish("failed", "push_outcome_unknown")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix push outcome unknown\n\n"
@@ -3049,6 +3507,8 @@ def main():
             )
             print("Push outcome is unknown; inspect the PR branch before retrying.")
         else:
+            _attempt_rollback(True, "push_rejected")
+            _autofix_report_finish("failed", "push_rejected")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not be pushed\n\n"
@@ -3058,9 +3518,11 @@ def main():
             print("The validated fix could not be pushed.")
         return
     except ValidationError:
+        _attempt_set_failure("pull_request_destination_changed")
         try:
             _rollback_attempt(initial_state)
         except Exception:
+            _attempt_rollback(False, "pull_request_destination_changed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -3069,7 +3531,9 @@ def main():
                 "required; no push was attempted.",
             )
             print("PR destination changed and rollback could not be verified.")
+            _autofix_report_finish("failed", "pull_request_destination_changed")
             return
+        _attempt_rollback(True, "pull_request_destination_changed")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix stopped safely\n\n"
@@ -3078,11 +3542,14 @@ def main():
             "back; nothing was pushed.",
         )
         print("PR destination changed after tests; the fix was rolled back.")
+        _autofix_report_finish("rolled_back", "pull_request_destination_changed")
         return
     except Exception:
+        _attempt_set_failure("commit_push_failed")
         try:
             _rollback_attempt(initial_state)
         except Exception:
+            _attempt_rollback(False, "commit_push_failed")
             _report(
                 repo, pr_number, token,
                 "### \U0001F916 Auto-fix could not safely continue\n\n"
@@ -3091,7 +3558,9 @@ def main():
                 "is required; do not retry blindly.",
             )
             print("Commit/push failed and rollback could not be verified.")
+            _autofix_report_finish("failed", "commit_push_failed")
             return
+        _attempt_rollback(True, "commit_push_failed")
         _report(
             repo, pr_number, token,
             "### \U0001F916 Auto-fix could not be pushed\n\n"
@@ -3100,6 +3569,7 @@ def main():
             "attempt was rolled back.",
         )
         print("The validated fix could not be committed and pushed.")
+        _autofix_report_finish("rolled_back", "commit_push_failed")
         return
 
     if has_test_command:
